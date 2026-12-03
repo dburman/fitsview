@@ -1,6 +1,6 @@
 //! Per-folder settings stored beside the images.
 //!
-//! Keep flags have to survive restarting the application, and they belong to
+//! Keep flags, and marks to reject, have to survive restarting the application, and they belong to
 //! the folder rather than to the machine: copy a session to another disk and
 //! the flags should travel with it. So they live in a small JSON file named
 //! `.fitsview.json` in the folder itself.
@@ -29,6 +29,15 @@ pub struct Sidecar {
     /// does not invalidate them.
     #[serde(default)]
     pub flagged: Vec<String>,
+
+    /// File names marked to reject: left out of stacks and exports until they
+    /// are moved to the trash or the mark is taken off.
+    ///
+    /// Left out of the file when empty, so a folder nobody has rejected
+    /// anything in reads exactly as it did before rejecting existed, and an
+    /// older version reading it keeps the list as a setting it does not know.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub rejected: Vec<String>,
 
     /// Master dark last used with this folder, as an absolute path.
     ///
@@ -72,6 +81,19 @@ impl Sidecar {
         names.sort();
         names.dedup();
         self.flagged = names;
+    }
+
+    /// Whether a file name is marked to reject.
+    #[must_use]
+    pub fn is_rejected(&self, name: &str) -> bool {
+        self.rejected.iter().any(|n| n == name)
+    }
+
+    /// Replaces the reject list with `names`, sorted as the flags are.
+    pub fn set_rejected(&mut self, mut names: Vec<String>) {
+        names.sort();
+        names.dedup();
+        self.rejected = names;
     }
 }
 
@@ -117,6 +139,7 @@ pub fn save(dir: &Path, sidecar: &Sidecar) -> std::io::Result<()> {
     // If there is nothing to remember, remove the file rather than leaving an
     // empty one cluttering the user's folder.
     if sidecar.flagged.is_empty()
+        && sidecar.rejected.is_empty()
         && sidecar.unknown.is_empty()
         && sidecar.master_dark.is_none()
         && sidecar.master_flat.is_none()
@@ -162,6 +185,50 @@ mod tests {
         assert!(back.is_flagged("a.fits"));
         assert!(back.is_flagged("b.fits"));
         assert!(!back.is_flagged("c.fits"));
+    }
+
+    #[test]
+    fn rejections_survive_a_save_and_load() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = Sidecar::default();
+        s.set_rejected(vec!["c.fits".into(), "a.fits".into(), "c.fits".into()]);
+        save(dir.path(), &s).unwrap();
+        let back = load(dir.path());
+        assert_eq!(back.rejected, vec!["a.fits", "c.fits"]);
+        assert!(back.is_rejected("c.fits"));
+        assert!(!back.is_rejected("b.fits"));
+    }
+
+    #[test]
+    fn rejections_alone_are_worth_writing_down() {
+        // The file is removed when there is nothing in it; a list of
+        // rejections is something.
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = Sidecar::default();
+        s.set_rejected(vec!["a.fits".into()]);
+        save(dir.path(), &s).unwrap();
+        assert!(path_for(dir.path()).exists());
+    }
+
+    #[test]
+    fn a_folder_with_nothing_rejected_writes_no_reject_list() {
+        // So an older version, and anyone reading the file, sees what it saw
+        // before rejecting existed.
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = Sidecar::default();
+        s.set_flagged(vec!["a.fits".into()]);
+        save(dir.path(), &s).unwrap();
+        let text = std::fs::read_to_string(path_for(dir.path())).unwrap();
+        assert!(!text.contains("rejected"), "{text}");
+    }
+
+    #[test]
+    fn a_sidecar_written_before_rejecting_existed_reads_as_nothing_rejected() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(path_for(dir.path()), br#"{"flagged":["a.fits"]}"#).unwrap();
+        let s = load(dir.path());
+        assert!(s.rejected.is_empty());
+        assert!(s.is_flagged("a.fits"));
     }
 
     #[test]

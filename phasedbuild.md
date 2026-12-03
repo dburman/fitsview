@@ -4106,6 +4106,150 @@ the user moved on is kept in the cache, so stepping back shows it at once.
   matched the master's size, so in a folder of mixed sizes a frame can be shown
   uncalibrated.
 
+
+---
+
+## Phase 31 — Out of the Window's Way, and Easier to Cull
+
+A review asked what would most improve the application to use. It found one
+cost every step through a folder still paid on the interface's thread, and five
+things a night's culling wanted and did not have.
+
+### What was wrong, and what was done
+
+**Every new frame was still drawn where the window is drawn.** Phase 10 found
+it and called moving it off the interface thread "the obvious next
+architectural change"; Phases 25 and 30 moved the reading and the calibrating,
+and this was what was left. Measuring the stretch, converting every sample to a
+display pixel and counting the histogram came to about 16 ms for a 24-megapixel
+mono frame and 26 ms for colour, against 16.7 ms for a frame at sixty a second,
+so every step dropped a frame and colour visibly stuttered. `render.rs` now
+does all three on a thread of its own, `fitsview-overview`, and the
+full-resolution detail shown when zoomed in on another, `fitsview-detail`, so
+that a pan asking for a new tile can never displace the overview of the frame
+just stepped to. The window only registers the finished pixels.
+
+Both workers keep only the newest request, the rule `prepare.rs` already
+followed, so that rule now lives once in `latest.rs` and the preparer uses it
+too. An answer is taken when it is newer than what is on screen, even if the
+model has moved on since it was asked for: with an arrow key held, the model
+always has, and waiting for an answer that matched would show nothing until the
+key was let go. Until the new frame's picture is ready the last one stays up,
+unless it is a different size, which would be stretched across the wrong
+rectangle; then the window says it is loading. A detail is drawn with the
+mapping of the overview beneath it, so it waits for that overview, and one
+belonging to an older overview is never drawn over a newer one. Each worker
+wakes the window when it finishes, rather than leaving the answer until the
+mouse moves.
+
+| Drawing a new frame, 24 MP | On the interface thread before | Now, on the renderer's |
+|------|------|------|
+| Mono, stretched | about 16 ms | 14.5 ms |
+| Colour, stretched | about 26 ms | 28.3 ms |
+
+The figures on the right are `cargo bench -p fitsview --bench display`'s new
+`overview` group, which does the three together, the conversion and the
+histogram side by side. What the interface thread pays now is handing a
+finished image to egui; copying it to the GPU happens while painting, as it
+always did, and has no benchmark here because it needs a GPU.
+
+**The review's own numbers were off by machine load.** The first run of the
+display benchmarks reported the 4-megapixel conversion at 16 ms, five times
+Phase 10's figure; on a quiet machine it was 3.6 ms. Phase 10 recorded the same
+lesson. It is recorded again because it happened again.
+
+**A frame could only be kept out of a stack by deleting it.** `X` marks a frame
+to reject. It is struck through in the list and left out of every stack and
+export, whose closing message says how many were left out; nothing happens to
+the file. **Rejected → Move to the trash** sends them all, after a confirmation
+that names the first eight, and on macOS, where a deleted file cannot be put
+back from inside the application, this is the undo a single delete lacks.
+Rejections are written beside the keep flags in `.fitsview.json`, as a
+`rejected` list left out of the file when empty, so a folder nobody has
+rejected anything in reads as it did before. Keeping and rejecting take each
+other off; a sidecar that somehow lists a frame as both is read as keeping it.
+
+**The frames that stand out had to be found and dealt with one at a time.**
+**Rejected → Reject the frames that stand out** marks every frame outside the
+usual range of any measure the folder has, the same ranges that colour a figure
+orange in the list, passing over frames marked to keep. Before the folder is
+measured it says to measure it. The rejected frames still count towards the
+usual ranges: a rejection is a decision about a frame, not about what a typical
+frame of the night looks like.
+
+**There was no way to flip between two frames.** `C` goes back to the frame
+viewed before, and again to return, keeping the zoom and pan as stepping does.
+The frame to go back to is kept in the loader's wanted list, so the flip shows
+it at once however far apart in the list the two are — as read from the file.
+With calibration or colour on, it may have to be made ready again first, since
+the cache of prepared frames holds only three. A frame deleted, trashed
+or renamed away is never what is flipped to; one removed from disk behind the
+application's back is reported. Opening another folder forgets it.
+
+**Zoom needed a wheel.** `+` (or `=`) and `-` zoom by the square root of two
+about the middle of the window, and the toolbar has the same as buttons. With
+Command or Control held they are left to egui, which scales the interface.
+
+**It could only be started from a terminal.** The macOS download now holds
+`fitsview.app`, made by `scripts/package-macos.sh`: an `Info.plist`, an `.icns`
+drawn from the same code as the window icon by the `make-icon` example (which
+uses the `png` crate, as a dev-dependency only), and an ad-hoc signature over
+the whole bundle. It does not claim FITS files: macOS hands a double-clicked
+file to an application as an Apple Event, which winit does not pass on, and
+receiving it would take an Objective-C delegate written in `unsafe` code. The
+Linux download holds a desktop entry, its icon and `install.sh`, which installs
+the three under the home folder and writes the program's full path into the
+entry, quoted, because a desktop session's PATH does not always include
+`~/.local/bin`. The release workflow validates the entry with
+`desktop-file-validate` and starts the bundled macOS program before packing
+either. The window icon is now drawn at 256 pixels rather than 64, which a Dock
+on a high-density display shows at full size.
+
+**An older macOS would have closed the application as it opened.** Launched
+from the Finder, older versions pass `-psn_` and a process number. The argument
+parser read any unknown flag as a request for help, printed it to nowhere, and
+quit. That argument is now ignored.
+
+### Acceptance criteria
+
+- [x] Stepping to a new frame measures, converts and counts nothing on the
+      interface thread; a test asserts the frame that asks for a picture
+      returns without one.
+- [x] Each frame's picture is asked for once, and the last stays up until the
+      next is ready, unless their sizes differ.
+- [x] An older picture never replaces a newer one, and a detail is never drawn
+      over an overview it does not belong to.
+- [x] A rejected frame is left out of stacks and exports, survives reopening the
+      folder, and is not moved to the trash until that is confirmed.
+- [x] Rejecting the frames that stand out passes over frames marked to keep, and
+      says to measure first when nothing is measured.
+- [x] `C` returns to the frame viewed before, instantly, at the same zoom and
+      pan, and never to a frame that has gone.
+- [x] `+` and `-` zoom about the middle of the window.
+- [x] `scripts/package-macos.sh` builds a bundle that `codesign --verify
+      --strict` accepts and whose program starts; the Linux desktop entry
+      passes `desktop-file-validate`, and `install.sh` writes a valid entry for
+      a home folder with a space in its name.
+- [x] `-psn_` is ignored on the command line.
+
+### Not done
+
+- **The release workflow's new packaging steps have not run on GitHub.** The
+  scripts they call were run on an Apple silicon Mac and, for Linux, in an
+  Ubuntu 24.04 container; the steps themselves run first at the next tag, or
+  with `gh workflow run Release --ref main`.
+- **Double-clicking a FITS file in the Finder** does not open it in fitsview,
+  for the reason above. On Linux it does, through the desktop entry.
+- **Neighbours are not drawn ahead.** The loader reads them ahead, but each
+  frame's picture is drawn when it is reached, about 15 ms for mono, during
+  which the last frame stays on screen.
+- **The Calibration panel's plan still counts rejected frames.** It reads
+  every frame's header off the interface thread, and doing that again on every
+  `X` was not worth it; a filter whose frames are all rejected is still listed.
+  Stacking and exporting leave them out regardless.
+- **Neither the `.app` nor the Linux desktop entry has been launched from a
+  desktop yet.** See `docs/manual-tests.md`.
+
 ---
 
 ## 9. Performance Checklist (apply throughout)

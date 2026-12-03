@@ -1423,6 +1423,7 @@ dependencies = [
  "env_logger",
  "fits-core",
  "log",
+ "png",
  "rayon",
  "rfd",
  "serde",

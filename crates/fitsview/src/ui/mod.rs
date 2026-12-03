@@ -18,10 +18,8 @@ use std::sync::Arc;
 
 use egui::{TextureHandle, TextureOptions, Ui};
 
-/// What the histogram strip needs, computed once per image.
+/// What the histogram strip needs, drawn once per image with its overview.
 pub struct HistogramView {
-    /// The model generation it was built from.
-    generation: u64,
     /// The distribution of the samples.
     pub histogram: fits_core::Histogram,
     /// The stretch in force, for marking the black point and midtone.
@@ -31,6 +29,7 @@ use fits_core::stars::DetectionParams;
 use fits_core::stretch::StretchParams;
 
 use crate::app::{Action, Model};
+use crate::render::{Detail, Overview, Renderer};
 use crate::texture::{self, DetailRegion, Mapping};
 
 /// Storage keys for settings that outlive a session.
@@ -50,32 +49,48 @@ const KEY_STAR_THRESHOLD: &str = "star_threshold";
 const KEY_STAR_MINIMUM_AREA: &str = "star_minimum_area";
 const KEY_STAR_LIMIT: &str = "star_limit";
 
-/// The `eframe` application: a model, a cached texture, and the glue between
-/// them.
+/// The picture on screen: the overview of a frame, uploaded.
+struct Shown {
+    /// The model generation it was drawn for. Older than the model's while
+    /// the next frame is being drawn, which is when it stays on screen.
+    generation: u64,
+    /// The size of the frame it shows, in image pixels.
+    size: (usize, usize),
+    /// How it was drawn, which the detail must match.
+    mapping: Mapping,
+    /// The uploaded pixels.
+    texture: TextureHandle,
+}
+
+/// The `eframe` application: a model, the picture drawn from it, and the glue
+/// between them.
 pub struct FitsViewApp {
     model: Model,
-    /// The uploaded overview texture, tagged with the model generation it was
-    /// built from, so it is rebuilt only when the displayed image changes.
-    texture: Option<(u64, TextureHandle)>,
-    /// How samples are turned into display bytes, built once per image.
+    /// Draws pictures of the frame on screen, off this thread.
+    renderer: Renderer,
+    /// The overview on screen, if one has been drawn.
     ///
-    /// Shared by the overview texture, the detail texture and the histogram's
-    /// marks. Each used to build its own, which measured the image's background
-    /// three times over, and again on every pan once zoomed in.
-    mapping: Option<(u64, Mapping)>,
-    /// The distribution of the displayed image's samples, and where the
-    /// stretch puts its black point and midtone.
-    ///
-    /// Both are rebuilt only when the image changes. Measuring the stretch
-    /// costs 12 ms on a full frame, so doing it while drawing would spend most
-    /// of a frame's budget on a decoration, every frame.
+    /// Replaced only when a newer one is ready, so stepping to the next frame
+    /// leaves the last one showing for the few milliseconds the new one takes
+    /// to draw rather than flashing an empty window.
+    shown: Option<Shown>,
+    /// The generation an overview was last asked for, so that each is asked
+    /// for once.
+    asked: Option<u64>,
+    /// The distribution of the shown frame's samples, and where the stretch
+    /// puts its black point and midtone. Drawn with the overview.
     histogram: Option<HistogramView>,
-    /// A full-resolution texture for the visible part of the image, used once
+    /// A full-resolution picture of the visible part of the frame, used once
     /// the zoom passes the point where the overview is being magnified.
     ///
     /// Tagged with the generation and the region, so panning within a tile
-    /// reuses it and only a real change rebuilds it.
+    /// reuses it and only a real change draws it again.
     detail: Option<(u64, DetailRegion, TextureHandle)>,
+    /// The detail last asked for, so that each is asked for once.
+    asked_detail: Option<(u64, DetailRegion)>,
+    /// Whether the renderer has been told how to wake the window, which needs
+    /// the window's context and so waits for the first frame.
+    waking: bool,
 }
 
 impl FitsViewApp {
@@ -88,10 +103,13 @@ impl FitsViewApp {
         }
         Self {
             model,
-            texture: None,
-            detail: None,
-            mapping: None,
+            renderer: Renderer::new(),
+            shown: None,
+            asked: None,
             histogram: None,
+            detail: None,
+            asked_detail: None,
+            waking: false,
         }
     }
 
@@ -170,107 +188,132 @@ impl FitsViewApp {
         &self.model
     }
 
-    /// Rebuilds the texture when the displayed image has changed.
+    /// Brings the picture on screen in step with the model: takes in whatever
+    /// the renderer has finished, and asks it for whatever is now missing.
     ///
-    /// Uploading is the expensive part of showing a large image, so it happens
-    /// once per image rather than once per frame.
-    fn sync_texture(&mut self, ui: &Ui) {
+    /// Nothing here measures or converts a sample. That all happens on the
+    /// renderer's threads; this only hands finished pixels to the GPU.
+    fn sync_picture(&mut self, ctx: &egui::Context) {
+        if !self.waking {
+            let ctx = ctx.clone();
+            self.renderer.set_waker(move || ctx.request_repaint());
+            self.waking = true;
+        }
+
+        for overview in self.renderer.poll_overviews() {
+            self.take_overview(ctx, overview);
+        }
+        for detail in self.renderer.poll_details() {
+            self.take_detail(ctx, detail);
+        }
+
         let Some(loaded) = &self.model.loaded else {
-            self.texture = None;
+            self.shown = None;
+            self.histogram = None;
             self.detail = None;
             return;
         };
-        if self
-            .texture
+        let generation = self.model.generation;
+        let current = self
+            .shown
             .as_ref()
-            .is_some_and(|(generation, _)| *generation == self.model.generation)
+            .is_some_and(|s| s.generation == generation);
+        if !current && self.asked != Some(generation) {
+            let stretch = self
+                .model
+                .stretch_enabled
+                .then_some(self.model.stretch_params);
+            self.renderer
+                .request_overview(generation, Arc::clone(&loaded.image), stretch);
+            self.asked = Some(generation);
+        }
+        self.sync_detail();
+    }
+
+    /// Puts a finished overview on screen, unless a newer one is already
+    /// there.
+    ///
+    /// One drawn for a generation the model has since left is still taken
+    /// when it is newer than what is showing: while an arrow key is held, the
+    /// model moves on before each frame is drawn, and waiting for one that
+    /// matches would leave the first frame showing until the key was let go.
+    fn take_overview(&mut self, ctx: &egui::Context, overview: Overview) {
+        if self.model.loaded.is_none()
+            || self
+                .shown
+                .as_ref()
+                .is_some_and(|s| s.generation >= overview.generation)
         {
             return;
         }
-
-        let image = &loaded.image;
-        let factor =
-            texture::downsample_factor(image.width, image.height, texture::MAX_TEXTURE_EDGE);
-        if factor > 1 {
+        let Overview {
+            generation,
+            size,
+            mapping,
+            colour,
+            histogram,
+        } = overview;
+        if size.0 > texture::MAX_TEXTURE_EDGE || size.1 > texture::MAX_TEXTURE_EDGE {
             log::debug!(
-                "downsampling {}x{} by {factor} for display",
-                image.width,
-                image.height
+                "showing {}x{} shrunk to {}x{}",
+                size.0,
+                size.1,
+                colour.size[0],
+                colour.size[1]
             );
         }
-        let image = Arc::clone(image);
-        let mapping = self.mapping_for(&image);
-        let colour = texture::to_color_image(&image, &mapping, factor);
-        let handle = ui
-            .ctx()
-            .load_texture("fits-image", colour, TextureOptions::LINEAR);
-        self.texture = Some((self.model.generation, handle));
-        // The overview changed, so any detail built from the old one is stale.
+        let handle = ctx.load_texture("fits-image", colour, TextureOptions::LINEAR);
+        self.histogram = Some(HistogramView {
+            histogram,
+            stretch: mapping.stretch(),
+        });
+        self.shown = Some(Shown {
+            generation,
+            size,
+            mapping,
+            texture: handle,
+        });
+        // A detail drawn from the old overview's mapping belongs to it.
         self.detail = None;
+        self.asked_detail = None;
     }
 
-    /// The tone mapping for the displayed image, built once and reused.
-    fn mapping_for(&mut self, image: &fits_core::FitsImage) -> Mapping {
-        if let Some((generation, mapping)) = &self.mapping {
-            if *generation == self.model.generation {
-                return mapping.clone();
-            }
-        }
-        let mapping = if self.model.stretch_enabled {
-            Mapping::stretched(image, &self.model.stretch_params)
-        } else {
-            Mapping::linear(image)
-        };
-        self.mapping = Some((self.model.generation, mapping.clone()));
-        mapping
-    }
-
-    /// Recomputes the histogram when the displayed image changes.
-    ///
-    /// Counting samples is cheap but not free, and the distribution changes
-    /// only when the image does.
-    fn sync_histogram(&mut self) {
-        if !self.model.show_histogram {
-            return;
-        }
-        let Some(loaded) = &self.model.loaded else {
-            self.histogram = None;
-            return;
-        };
-        if self
-            .histogram
+    /// Puts a finished detail on screen, if it belongs to the overview there.
+    fn take_detail(&mut self, ctx: &egui::Context, detail: Detail) {
+        if !self
+            .shown
             .as_ref()
-            .is_some_and(|view| view.generation == self.model.generation)
+            .is_some_and(|s| s.generation == detail.generation)
         {
             return;
         }
-
-        // The stretch comes from the mapping the texture already built.
-        let image = Arc::clone(&loaded.image);
-        let stretch = self.mapping_for(&image).stretch();
-
-        self.histogram = Some(HistogramView {
-            generation: self.model.generation,
-            histogram: fits_core::histogram::compute(&image),
-            stretch,
-        });
+        log::debug!(
+            "detail {}x{} at ({}, {})",
+            detail.colour.size[0],
+            detail.colour.size[1],
+            detail.region.x,
+            detail.region.y
+        );
+        // Nearest, not linear: the point of this picture is to show the pixels
+        // as they are, and smoothing them would undo that.
+        let handle = ctx.load_texture("fits-detail", detail.colour, TextureOptions::NEAREST);
+        self.detail = Some((detail.generation, detail.region, handle));
     }
 
-    /// Uploads the visible part of the image at full resolution, when the
+    /// Asks for the visible part of the frame at full resolution, when the
     /// overview is being magnified.
     ///
     /// Without this, "100%" on a full-frame image shows a texture that was
     /// shrunk to fit the size limit and then stretched back out, which is a
     /// blur rather than the image, and defeats the purpose of looking closely
     /// at a frame at all.
-    fn sync_detail(&mut self, ui: &Ui) {
+    fn sync_detail(&mut self) {
         let Some(loaded) = &self.model.loaded else {
-            self.detail = None;
             return;
         };
         // A newly opened image has not been fitted yet, so the zoom still holds
-        // whatever the previous view had. Asking now would upload a detail
-        // texture for a view about to be replaced.
+        // whatever the previous view had. Asking now would draw a detail for a
+        // view about to be replaced.
         if self.model.needs_fit {
             self.detail = None;
             return;
@@ -278,7 +321,6 @@ impl FitsViewApp {
         let image = &loaded.image;
         let factor =
             texture::downsample_factor(image.width, image.height, texture::MAX_TEXTURE_EDGE);
-
         let Some(region) = texture::detail_region_for(
             (image.width, image.height),
             factor,
@@ -289,31 +331,38 @@ impl FitsViewApp {
             return;
         };
 
-        // Nothing to do while the same region is already uploaded.
-        if self
-            .detail
-            .as_ref()
-            .is_some_and(|(g, r, _)| *g == self.model.generation && *r == region)
-        {
+        // The detail must be drawn the way the overview under it was, so it
+        // waits for the overview of this frame.
+        let generation = self.model.generation;
+        let Some(shown) = self.shown.as_ref().filter(|s| s.generation == generation) else {
+            return;
+        };
+        let wanted = (generation, region);
+        let have = self.detail.as_ref().map(|(g, r, _)| (*g, *r));
+        if have == Some(wanted) || self.asked_detail == Some(wanted) {
             return;
         }
+        self.renderer
+            .request_detail(generation, Arc::clone(image), shown.mapping.clone(), region);
+        self.asked_detail = Some(wanted);
+    }
 
-        let image = Arc::clone(image);
-        let mapping = self.mapping_for(&image);
-        let colour = texture::to_color_image_region(&image, &mapping, &region);
-        log::debug!(
-            "detail texture {}x{} at ({}, {})",
-            colour.size[0],
-            colour.size[1],
-            region.x,
-            region.y
-        );
-        // Nearest, not linear: the point of this texture is to show the pixels
-        // as they are, and smoothing them would undo that.
-        let handle = ui
-            .ctx()
-            .load_texture("fits-detail", colour, TextureOptions::NEAREST);
-        self.detail = Some((self.model.generation, region, handle));
+    /// The overview to draw, if there is one that fits the frame on screen.
+    ///
+    /// One of another frame of the same size stands in while this one is
+    /// drawn. One of a different size would be stretched across the wrong
+    /// rectangle, so nothing is drawn instead.
+    fn texture_to_draw(&self) -> Option<TextureHandle> {
+        let loaded = self.model.loaded.as_ref()?;
+        let shown = self.shown.as_ref()?;
+        (shown.size == (loaded.image.width, loaded.image.height)).then(|| shown.texture.clone())
+    }
+
+    /// The detail to draw over the overview, if one belongs to it.
+    fn detail_to_draw(&self) -> Option<(DetailRegion, TextureHandle)> {
+        let shown = self.shown.as_ref()?;
+        let (generation, region, handle) = self.detail.as_ref()?;
+        (*generation == shown.generation).then(|| (*region, handle.clone()))
     }
 }
 
@@ -388,22 +437,25 @@ impl eframe::App for FitsViewApp {
             self.model.handle(action);
         }
 
-        self.sync_histogram();
-        let histogram = self.histogram.take();
-        for action in histogram::show(ui, &self.model, histogram.as_ref()) {
+        self.sync_picture(ui.ctx());
+        let histogram = self
+            .histogram
+            .as_ref()
+            .filter(|_| self.model.show_histogram);
+        for action in histogram::show(ui, &self.model, histogram) {
             self.model.handle(action);
         }
-        self.histogram = histogram;
 
-        self.sync_texture(ui);
-        self.sync_detail(ui);
-        let texture = self.texture.as_ref().map(|(_, t)| t.clone());
-        let detail = self
-            .detail
-            .as_ref()
-            .map(|(_, region, handle)| (*region, handle.clone()));
-
-        for action in viewer::show(ui, &mut self.model, texture.as_ref(), detail.as_ref()) {
+        let texture = self.texture_to_draw();
+        let detail = self.detail_to_draw();
+        let drawing = self.model.loaded.is_some() && texture.is_none();
+        for action in viewer::show(
+            ui,
+            &mut self.model,
+            texture.as_ref(),
+            detail.as_ref(),
+            drawing,
+        ) {
             self.model.handle(action);
         }
         for action in dialogs::show(ui, &self.model) {
@@ -430,7 +482,7 @@ impl eframe::App for FitsViewApp {
         // the answer ever appeared came down to whether egui happened to paint
         // again for some other reason. On a machine that paints only when
         // something moves, that means waiting for the mouse.
-        if self.model.busy() {
+        if self.model.busy() || self.renderer.is_busy() {
             ui.ctx()
                 .request_repaint_after(std::time::Duration::from_millis(16));
         }
@@ -572,74 +624,184 @@ mod tests {
         (dir, app)
     }
 
+    /// A context that accepts textures as large as a real GPU does.
+    ///
+    /// One made with nothing told it allows 2048 pixels, smaller than the
+    /// 4096 the overview of a large frame is shrunk to.
+    fn context() -> egui::Context {
+        let ctx = egui::Context::default();
+        let _ = ctx.run_ui(
+            egui::RawInput {
+                max_texture_side: Some(16_384),
+                ..egui::RawInput::default()
+            },
+            |_| {},
+        );
+        ctx
+    }
+
+    /// Lets the renderer finish whatever it was asked for, taking it in as the
+    /// window would.
+    fn settle(app: &mut FitsViewApp, ctx: &egui::Context) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            app.sync_picture(ctx);
+            let current = app
+                .shown
+                .as_ref()
+                .is_some_and(|s| s.generation == app.model.generation);
+            if current && !app.renderer.is_busy() {
+                return;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the picture was never drawn"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+    }
+
     #[test]
-    fn the_tone_mapping_is_built_once_and_shared() {
-        // The overview texture, the detail texture and the histogram all need
-        // it. Each building its own measured the image's background three times
-        // over, and again on every pan once zoomed in.
+    fn nothing_is_drawn_on_the_interface_thread() {
+        // Measuring the stretch and converting every sample took 16 ms on a
+        // mono frame and 26 ms on colour, where the window is drawn. The frame
+        // that asks for a picture must return without one.
         let (_dir, mut app) = app_showing_a_frame();
+        let ctx = context();
+        app.sync_picture(&ctx);
+        assert!(
+            app.shown.is_none(),
+            "it was drawn here rather than handed off"
+        );
+        assert_eq!(app.asked, Some(app.model.generation));
+        assert!(app.renderer.is_busy());
+    }
+
+    #[test]
+    fn the_picture_arrives_and_is_asked_for_once() {
+        let (_dir, mut app) = app_showing_a_frame();
+        let ctx = context();
+        settle(&mut app, &ctx);
+        assert!(app.texture_to_draw().is_some());
+        assert!(app.histogram.is_some(), "the histogram comes with it");
+
+        // Frames that change nothing ask for nothing.
+        for _ in 0..5 {
+            app.sync_picture(&ctx);
+            assert!(
+                !app.renderer.is_busy(),
+                "an unchanged frame was drawn again"
+            );
+        }
+    }
+
+    #[test]
+    fn the_tone_mapping_follows_the_stretch() {
+        let (_dir, mut app) = app_showing_a_frame();
+        let ctx = context();
+        settle(&mut app, &ctx);
+        assert_eq!(app.shown.as_ref().unwrap().mapping.stretch(), None);
+        assert!(app.histogram.as_ref().unwrap().stretch.is_none());
+
         app.model.handle(Action::ToggleStretch);
-
-        let image = Arc::clone(&app.model.loaded.as_ref().unwrap().image);
-        let first = app.mapping_for(&image);
-        assert!(first.stretch().is_some(), "the stretch should be recorded");
-
-        // A second request for the same image must not measure it again.
-        let cached = app
-            .mapping
-            .as_ref()
-            .map(|(generation, _)| *generation)
-            .expect("it should have been cached");
-        assert_eq!(cached, app.model.generation);
-
-        let again = app.mapping_for(&image);
+        settle(&mut app, &ctx);
+        let stretch = app.shown.as_ref().unwrap().mapping.stretch();
+        assert!(stretch.is_some(), "the stretch should be recorded");
         assert_eq!(
-            again.stretch(),
-            first.stretch(),
-            "the same mapping should come back"
+            app.histogram.as_ref().unwrap().stretch,
+            stretch,
+            "the histogram marks what the picture shows"
         );
-    }
-
-    #[test]
-    fn a_changed_image_gets_a_fresh_mapping() {
-        let (_dir, mut app) = app_showing_a_frame();
-        let image = Arc::clone(&app.model.loaded.as_ref().unwrap().image);
-        let _ = app.mapping_for(&image);
-        let before = app.mapping.as_ref().unwrap().0;
-
-        app.model.generation += 1;
-        let _ = app.mapping_for(&image);
-        assert_ne!(
-            app.mapping.as_ref().unwrap().0,
-            before,
-            "a new image must not keep the old mapping"
-        );
-    }
-
-    #[test]
-    fn a_linear_mapping_records_no_stretch_to_mark() {
-        let (_dir, mut app) = app_showing_a_frame();
-        assert!(!app.model.stretch_enabled);
-        let image = Arc::clone(&app.model.loaded.as_ref().unwrap().image);
-        assert_eq!(app.mapping_for(&image).stretch(), None);
     }
 
     #[test]
     fn the_histogram_is_not_rebuilt_while_the_image_is_unchanged() {
-        // Measuring the stretch for the marks costs 12 ms on a full frame.
-        // Doing it while drawing would spend most of a frame's budget on a
-        // decoration, sixty times a second.
-        use fits_core::testutil::{write_synthetic, SyntheticSpec};
+        let (_dir, mut app) = app_showing_a_frame();
+        let ctx = context();
+        app.model.handle(Action::ToggleHistogram);
+        app.model.handle(Action::ToggleStretch);
+        settle(&mut app, &ctx);
 
+        // Mark the copy held. Drawing it again would discard the mark.
+        app.histogram.as_mut().unwrap().histogram.counted = 12_345;
+        settle(&mut app, &ctx);
+        assert_eq!(
+            app.histogram.as_ref().unwrap().histogram.counted,
+            12_345,
+            "an unchanged image must not be measured again"
+        );
+
+        app.model.generation += 1;
+        settle(&mut app, &ctx);
+        assert_ne!(
+            app.histogram.as_ref().unwrap().histogram.counted,
+            12_345,
+            "a changed image should be measured afresh"
+        );
+    }
+
+    #[test]
+    fn the_last_picture_stays_until_the_next_is_drawn() {
+        // Stepping to the next frame must not flash an empty window while it
+        // is drawn.
+        let (_dir, mut app) = app_showing_a_frame();
+        let ctx = context();
+        settle(&mut app, &ctx);
+        let before = app.shown.as_ref().unwrap().generation;
+
+        app.model.generation += 1;
+        app.sync_picture(&ctx);
+        assert_eq!(app.shown.as_ref().unwrap().generation, before);
+        assert!(app.texture_to_draw().is_some(), "the old picture stays up");
+
+        settle(&mut app, &ctx);
+        assert_eq!(app.shown.as_ref().unwrap().generation, app.model.generation);
+    }
+
+    #[test]
+    fn a_picture_of_another_size_is_not_drawn_over_a_frame() {
+        let (_dir, mut app) = app_showing_a_frame();
+        let ctx = context();
+        settle(&mut app, &ctx);
+        app.shown.as_mut().unwrap().size = (16, 16);
+        assert!(
+            app.texture_to_draw().is_none(),
+            "it would be stretched across the wrong rectangle"
+        );
+    }
+
+    #[test]
+    fn an_older_picture_never_replaces_a_newer_one() {
+        // Answers can come back after a newer one has been taken: the overview
+        // worker finishes what it started even when it is no longer wanted.
+        let (_dir, mut app) = app_showing_a_frame();
+        let ctx = context();
+        app.model.generation += 5;
+        settle(&mut app, &ctx);
+        let newest = app.shown.as_ref().unwrap().generation;
+
+        let image = Arc::clone(&app.model.loaded.as_ref().unwrap().image);
+        let older = crate::render::draw_overview(newest - 1, &image, None);
+        app.take_overview(&ctx, older);
+        assert_eq!(app.shown.as_ref().unwrap().generation, newest);
+    }
+
+    #[test]
+    fn zooming_in_on_a_large_frame_draws_its_detail_off_the_interface_thread() {
+        use fits_core::testutil::{write_synthetic, SyntheticSpec};
+        // Wider than the largest texture, so the overview is shrunk and "100%"
+        // needs a detail to show the real pixels.
+        let width = texture::MAX_TEXTURE_EDGE + 8;
         let dir = tempfile::tempdir().unwrap();
+        #[allow(clippy::cast_precision_loss)]
+        let pixels: Vec<f64> = (0..width * 16).map(|i| (i % 1000) as f64).collect();
         write_synthetic(
             dir.path(),
-            "light.fits",
-            &SyntheticSpec::new(32, 32, 16),
-            &(0..1024).map(f64::from).collect::<Vec<_>>(),
+            "wide.fits",
+            &SyntheticSpec::new(width, 16, 16),
+            &pixels,
         )
         .unwrap();
-
         let mut app = FitsViewApp::new(None);
         app.model.handle(Action::Open(dir.path().to_path_buf()));
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
@@ -647,28 +809,37 @@ mod tests {
             app.model.poll();
             std::thread::sleep(std::time::Duration::from_millis(2));
         }
-        app.model.handle(Action::ToggleHistogram);
-        app.model.handle(Action::ToggleStretch);
+        let viewport = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0));
+        app.model.set_viewport(viewport);
+        app.model.handle(Action::ActualSize);
 
-        app.sync_histogram();
-        assert!(app.histogram.is_some(), "it should have been built once");
-
-        // Mark the cached copy. A rebuild would discard the mark.
-        app.histogram.as_mut().unwrap().histogram.counted = 12_345;
-        app.sync_histogram();
-        assert_eq!(
-            app.histogram.as_ref().unwrap().histogram.counted,
-            12_345,
-            "an unchanged image must not be measured again"
+        let ctx = context();
+        app.sync_picture(&ctx);
+        assert!(
+            app.asked_detail.is_none(),
+            "the detail waits for its overview, whose mapping it must share"
         );
+        // Settling takes in the overview, which asks for the detail, and then
+        // waits for that too.
+        settle(&mut app, &ctx);
+        assert!(app.asked_detail.is_some());
+        let (region, _) = app.detail_to_draw().expect("the detail should be drawn");
+        assert!(region.width <= width && region.height <= 16);
 
-        // A new image is a different matter.
+        // A new frame's overview takes the old detail with it, and the new
+        // frame's own detail follows.
         app.model.generation += 1;
-        app.sync_histogram();
-        assert_ne!(
-            app.histogram.as_ref().unwrap().histogram.counted,
-            12_345,
-            "a changed image should be measured afresh"
+        let image = Arc::clone(&app.model.loaded.as_ref().unwrap().image);
+        let next = crate::render::draw_overview(app.model.generation, &image, None);
+        app.take_overview(&ctx, next);
+        assert!(
+            app.detail_to_draw().is_none(),
+            "a detail drawn for another frame must not be shown over this one"
+        );
+        settle(&mut app, &ctx);
+        assert_eq!(
+            app.detail.as_ref().map(|(g, _, _)| *g),
+            Some(app.model.generation)
         );
     }
 

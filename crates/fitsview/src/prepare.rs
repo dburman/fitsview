@@ -12,12 +12,14 @@
 //! queue a quarter of a second for every frame passed over.
 
 use std::path::{Path, PathBuf};
-use std::sync::{mpsc, Arc, Condvar, Mutex};
+use std::sync::Arc;
 
 use fits_core::calib::{self, MasterFlat, MasterFrame};
 use fits_core::debayer::BayerPattern;
 use fits_core::gradient;
 use fits_core::FitsImage;
+
+use crate::latest::Latest;
 
 /// What is done to a frame to make it the one shown.
 #[derive(Debug, Clone, Default)]
@@ -93,25 +95,10 @@ pub struct Prepared {
     pub result: Result<Arc<FitsImage>, String>,
 }
 
-/// What the worker is to do next.
-#[derive(Debug)]
-struct Slot {
-    /// The newest request not yet started.
-    next: Option<Request>,
-    /// False once the preparer is dropped, which tells the worker to stop.
-    open: bool,
-}
-
 /// Makes frames ready on a worker thread, the newest first and only.
 #[derive(Debug)]
 pub struct Preparer {
-    slot: Arc<(Mutex<Slot>, Condvar)>,
-    results: mpsc::Receiver<Prepared>,
-    /// Where an answer made on this thread is sent, when there is no worker.
-    here: mpsc::Sender<Prepared>,
-    worker: Option<std::thread::JoinHandle<()>>,
-    /// Requests made and not yet answered.
-    outstanding: usize,
+    worker: Latest<Request, Prepared>,
 }
 
 impl Default for Preparer {
@@ -124,121 +111,31 @@ impl Preparer {
     /// A preparer with its worker waiting.
     #[must_use]
     pub fn new() -> Self {
-        let slot = Arc::new((
-            Mutex::new(Slot {
-                next: None,
-                open: true,
-            }),
-            Condvar::new(),
-        ));
-        let (tx, results) = mpsc::channel();
-        let here = tx.clone();
-        let worker_slot = Arc::clone(&slot);
-        let worker = std::thread::Builder::new()
-            .name("fitsview-prepare".into())
-            .spawn(move || worker_loop(&worker_slot, &tx))
-            .ok();
         Self {
-            slot,
-            results,
-            here,
-            worker,
-            outstanding: 0,
+            worker: Latest::new("fitsview-prepare", answer),
         }
     }
 
     /// Asks for `image`, the frame at `path`, made ready by `recipe`, in place
     /// of any request the worker has not yet started.
-    ///
-    /// Without a worker — the system would not start a thread — the frame is
-    /// made ready here and now, which is slow but still right.
     pub fn request(&mut self, generation: u64, path: &Path, image: Arc<FitsImage>, recipe: Recipe) {
-        let request = Request {
+        self.worker.request(Request {
             generation,
             path: path.to_path_buf(),
             image,
             recipe,
-        };
-        if self.worker.is_none() {
-            log::warn!("no thread to prepare frames on; preparing it here");
-            self.outstanding += 1;
-            let _ = self.here.send(answer(request));
-            return;
-        }
-        let (lock, cv) = &*self.slot;
-        if let Ok(mut slot) = lock.lock() {
-            if slot.next.replace(request).is_none() {
-                self.outstanding += 1;
-            }
-        }
-        cv.notify_all();
+        });
     }
 
     /// Everything finished since the last call. Never blocks.
     pub fn poll(&mut self) -> Vec<Prepared> {
-        let mut out = Vec::new();
-        while let Ok(prepared) = self.results.try_recv() {
-            self.outstanding = self.outstanding.saturating_sub(1);
-            out.push(prepared);
-        }
-        if self
-            .worker
-            .as_ref()
-            .is_some_and(std::thread::JoinHandle::is_finished)
-        {
-            // A worker that stopped answers nothing more.
-            self.outstanding = 0;
-        }
-        out
+        self.worker.poll()
     }
 
     /// Whether an answer is still to come.
     #[must_use]
     pub fn is_busy(&self) -> bool {
-        self.outstanding > 0
-    }
-}
-
-impl Drop for Preparer {
-    fn drop(&mut self) {
-        {
-            let (lock, cv) = &*self.slot;
-            if let Ok(mut slot) = lock.lock() {
-                slot.open = false;
-                slot.next = None;
-            }
-            cv.notify_all();
-        }
-        if let Some(handle) = self.worker.take() {
-            let _ = handle.join();
-        }
-    }
-}
-
-/// The worker: wait for a request, make it ready, send it back.
-fn worker_loop(slot: &Arc<(Mutex<Slot>, Condvar)>, tx: &mpsc::Sender<Prepared>) {
-    let (lock, cv) = &**slot;
-    loop {
-        let request = {
-            let Ok(mut guard) = lock.lock() else {
-                return;
-            };
-            loop {
-                if !guard.open {
-                    return;
-                }
-                if let Some(request) = guard.next.take() {
-                    break request;
-                }
-                guard = match cv.wait(guard) {
-                    Ok(guard) => guard,
-                    Err(_) => return,
-                };
-            }
-        };
-        if tx.send(answer(request)).is_err() {
-            return; // nobody is listening any more
-        }
+        self.worker.is_busy()
     }
 }
 

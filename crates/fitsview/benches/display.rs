@@ -55,6 +55,7 @@ fn bench_per_frame(c: &mut Criterion) {
                 size: 1024,
                 stamp: None,
                 flagged: false,
+                rejected: false,
                 quality: Some(fits_core::Quality {
                     background: 1000.0 + f64::from(i % 17),
                     noise: 20.0,
@@ -180,5 +181,29 @@ fn bench_texture(c: &mut Criterion) {
     group.finish();
 }
 
-criterion_group!(benches, bench_texture, bench_per_frame);
+/// Everything a new frame needs before it can be shown — the stretch measured,
+/// every sample converted, the histogram counted — as the renderer does it, on
+/// its own thread. The window used to pay all of this itself; now it pays none
+/// of it, and this is how long the picture takes to follow the selection.
+fn bench_overview(c: &mut Criterion) {
+    use fitsview::render::draw_overview;
+
+    let mut group = c.benchmark_group("overview");
+    group.sample_size(20);
+    let params = StretchParams::default();
+
+    let full = mono(6000, 4000);
+    group.bench_function("24 MP mono, stretched", |b| {
+        b.iter(|| black_box(draw_overview(0, black_box(&full), Some(&params))));
+    });
+
+    let full_rgb = colour(6000, 4000);
+    group.bench_function("24 MP colour, stretched", |b| {
+        b.iter(|| black_box(draw_overview(0, black_box(&full_rgb), Some(&params))));
+    });
+
+    group.finish();
+}
+
+criterion_group!(benches, bench_texture, bench_per_frame, bench_overview);
 criterion_main!(benches);

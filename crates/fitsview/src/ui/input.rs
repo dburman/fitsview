@@ -84,6 +84,9 @@ pub fn actions_for(frame: &Frame) -> Vec<Action> {
                 }
             }
             Key::K => out.push(Action::ToggleFlag),
+            // Reject: left out of stacks and exports, the file untouched. Not
+            // with Command or Control, which is cutting.
+            Key::X if !modifiers.command => out.push(Action::ToggleReject),
             Key::F2 => out.push(Action::BeginRename),
             // View.
             Key::S if modifiers.shift => out.push(Action::ToggleStars),
@@ -99,6 +102,14 @@ pub fn actions_for(frame: &Frame) -> Vec<Action> {
             Key::F if modifiers.shift => out.push(Action::ToggleApplyFlat),
             Key::F => out.push(Action::FitToWindow),
             Key::Num1 => out.push(Action::ActualSize),
+            // Zoom for anyone without a wheel. Equals is the unshifted plus on
+            // most keyboards. With Command or Control held these belong to
+            // egui, which scales the whole interface.
+            Key::Plus | Key::Equals if !modifiers.command => out.push(Action::ZoomIn),
+            Key::Minus if !modifiers.command => out.push(Action::ZoomOut),
+            // Compare: back to the frame viewed before, and again to return.
+            // Not with Command or Control, which is copying.
+            Key::C if !modifiers.command => out.push(Action::FlipToPrevious),
             Key::Questionmark | Key::H => out.push(Action::ToggleHelp),
             Key::Escape => out.push(Action::ClearError),
             _ => {}
@@ -160,6 +171,84 @@ mod tests {
             ..frame()
         };
         assert_eq!(actions_for(&f), vec![Action::ActualSize]);
+    }
+
+    #[test]
+    fn plus_and_minus_zoom_from_the_keyboard() {
+        for k in [Key::Plus, Key::Equals] {
+            let f = Frame {
+                keys: key(k),
+                ..frame()
+            };
+            assert_eq!(actions_for(&f), vec![Action::ZoomIn], "{k:?}");
+        }
+        let f = Frame {
+            keys: key(Key::Minus),
+            ..frame()
+        };
+        assert_eq!(actions_for(&f), vec![Action::ZoomOut]);
+    }
+
+    #[test]
+    fn command_plus_and_minus_are_left_to_egui() {
+        // egui scales the whole interface with these, and doing both at once
+        // would zoom the image and the buttons together.
+        for k in [Key::Plus, Key::Equals, Key::Minus] {
+            let f = Frame {
+                keys: vec![(k, Modifiers::COMMAND)],
+                ..frame()
+            };
+            assert!(actions_for(&f).is_empty(), "{k:?}");
+        }
+    }
+
+    #[test]
+    fn c_flips_back_but_copying_does_not() {
+        let f = Frame {
+            keys: key(Key::C),
+            ..frame()
+        };
+        assert_eq!(actions_for(&f), vec![Action::FlipToPrevious]);
+        let f = Frame {
+            keys: vec![(Key::C, Modifiers::COMMAND)],
+            ..frame()
+        };
+        assert!(actions_for(&f).is_empty(), "Command+C is copying");
+    }
+
+    #[test]
+    fn flipping_and_zooming_wait_while_a_dialog_is_open() {
+        let f = Frame {
+            keys: keys(&[Key::C, Key::Plus, Key::Minus]),
+            modal: true,
+            ..frame()
+        };
+        assert!(actions_for(&f).is_empty());
+    }
+
+    #[test]
+    fn x_rejects_but_cutting_does_not() {
+        let f = Frame {
+            keys: key(Key::X),
+            ..frame()
+        };
+        assert_eq!(actions_for(&f), vec![Action::ToggleReject]);
+        let f = Frame {
+            keys: vec![(Key::X, Modifiers::COMMAND)],
+            ..frame()
+        };
+        assert!(actions_for(&f).is_empty(), "Command+X is cutting");
+    }
+
+    #[test]
+    fn rejecting_waits_while_a_dialog_is_open() {
+        // `x` typed into a new file name must stay in the name.
+        let f = Frame {
+            keys: key(Key::X),
+            modal: true,
+            ..frame()
+        };
+        assert!(actions_for(&f).is_empty());
     }
 
     #[test]

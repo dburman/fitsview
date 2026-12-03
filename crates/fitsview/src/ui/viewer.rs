@@ -13,11 +13,16 @@ use crate::ui::input::{actions_for, Frame};
 const BACKDROP: Color32 = Color32::from_gray(16);
 
 /// Draws the image and returns whatever this frame's input implies.
+///
+/// `drawing` says a frame is loaded but its picture is still being drawn,
+/// which happens for a moment when the frame is a different size from the
+/// last.
 pub fn show(
     ui: &mut Ui,
     model: &mut Model,
     texture: Option<&TextureHandle>,
     detail: Option<&(DetailRegion, TextureHandle)>,
+    drawing: bool,
 ) -> Vec<Action> {
     let mut actions = Vec::new();
 
@@ -55,7 +60,7 @@ pub fn show(
                 _ => {
                     let message = if model.arriving.is_some() {
                         "Still being written…"
-                    } else if model.loading {
+                    } else if model.loading || drawing {
                         "Loading…"
                     } else {
                         "Drop a FITS file or folder here, or use Open File…"

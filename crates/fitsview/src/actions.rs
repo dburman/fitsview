@@ -1,4 +1,4 @@
-//! Deleting, renaming and flagging files.
+//! Deleting, renaming, flagging and rejecting files.
 //!
 //! This is the only module that changes the user's files, so it is written to
 //! be tested exhaustively without ever touching a real trash can. Every
@@ -174,6 +174,13 @@ pub enum Outcome {
         name: String,
         /// Whether it is now flagged.
         flagged: bool,
+    },
+    /// A reject mark was put on or taken off.
+    Rejected {
+        /// The file's name.
+        name: String,
+        /// Whether it is now rejected.
+        rejected: bool,
     },
     /// The request had no effect, such as renaming a file to its own name.
     NoChange,
@@ -378,19 +385,126 @@ pub fn rename_selected(
 
 /// Turns the selected file's keep flag on or off.
 ///
+/// Keeping a frame takes off any mark to reject it: the two are opposite
+/// answers to the same question, and the newer one is the answer.
+///
 /// Returns `None` when nothing is selected.
 pub fn toggle_flag(folder: &mut Folder) -> Option<Outcome> {
     let index = folder.selected?;
     let entry = folder.files.get_mut(index)?;
     entry.flagged = !entry.flagged;
+    if entry.flagged {
+        entry.rejected = false;
+    }
     Some(Outcome::Flagged {
         name: entry.name.clone(),
         flagged: entry.flagged,
     })
 }
 
-/// Writes the folder's flags to its sidecar, preserving settings this version
-/// does not recognise.
+/// Puts a mark to reject on the selected file, or takes it off.
+///
+/// Rejecting a frame takes off any keep flag, as keeping one takes off a
+/// rejection. Nothing happens to the file: it is left out of stacks and
+/// exports, and goes only when the rejected frames are moved to the trash.
+///
+/// Returns `None` when nothing is selected.
+pub fn toggle_reject(folder: &mut Folder) -> Option<Outcome> {
+    let index = folder.selected?;
+    let entry = folder.files.get_mut(index)?;
+    entry.rejected = !entry.rejected;
+    if entry.rejected {
+        entry.flagged = false;
+    }
+    Some(Outcome::Rejected {
+        name: entry.name.clone(),
+        rejected: entry.rejected,
+    })
+}
+
+/// Marks to reject every frame that stands out from the rest of the folder by
+/// any measure, and returns their names.
+///
+/// A frame marked to keep is left alone: the user has already looked at it and
+/// decided. So is one already rejected, which is not news.
+pub fn reject_outliers(folder: &mut Folder) -> Vec<String> {
+    let mut names = Vec::new();
+    for index in folder.standing_out() {
+        let entry = &mut folder.files[index];
+        if entry.flagged || entry.rejected {
+            continue;
+        }
+        entry.rejected = true;
+        names.push(entry.name.clone());
+    }
+    names
+}
+
+/// Takes the mark off every rejected frame, and returns how many there were.
+pub fn clear_rejections(folder: &mut Folder) -> usize {
+    let mut cleared = 0;
+    for entry in folder.files.iter_mut().filter(|e| e.rejected) {
+        entry.rejected = false;
+        cleared += 1;
+    }
+    cleared
+}
+
+/// What moving the rejected frames to the trash did.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Trashed {
+    /// The names of the frames moved.
+    pub moved: Vec<String>,
+    /// The names of those that could not be, each with the reason.
+    pub failed: Vec<(String, String)>,
+}
+
+/// Moves every rejected frame to the trash and takes it out of the list.
+///
+/// One that cannot be moved stays in the list, still rejected, and is
+/// reported; the rest go regardless. The selection stays on the same file
+/// where it is still there, and otherwise on the first file after the one
+/// that was selected, as a single delete leaves it.
+pub fn trash_rejected(folder: &mut Folder, ops: &dyn FileOps) -> Trashed {
+    let selected = folder.selected;
+    let mut outcome = Trashed::default();
+    let mut kept = Vec::with_capacity(folder.files.len());
+    // Where the selection is now: its own new place if it is still listed,
+    // otherwise the place of the first file kept after it.
+    let mut landing = None;
+
+    for (index, entry) in std::mem::take(&mut folder.files).into_iter().enumerate() {
+        let goes = entry.rejected
+            && match ops.trash(&entry.path) {
+                Ok(()) => {
+                    outcome.moved.push(entry.name.clone());
+                    true
+                }
+                Err(reason) => {
+                    outcome.failed.push((entry.name.clone(), reason));
+                    false
+                }
+            };
+        let at_or_after_selection = selected.is_some_and(|s| index >= s);
+        if !goes {
+            if landing.is_none() && at_or_after_selection {
+                landing = Some(kept.len());
+            }
+            kept.push(entry);
+        }
+    }
+
+    folder.files = kept;
+    folder.selected = if folder.files.is_empty() {
+        None
+    } else {
+        Some(landing.unwrap_or(folder.files.len() - 1))
+    };
+    outcome
+}
+
+/// Writes the folder's keep flags and reject marks to its sidecar, preserving
+/// settings this version does not recognise.
 ///
 /// # Errors
 ///
@@ -398,14 +512,16 @@ pub fn toggle_flag(folder: &mut Folder) -> Option<Outcome> {
 /// on read-only media.
 pub fn save_flags(folder: &Folder) -> std::io::Result<()> {
     let mut existing: Sidecar = sidecar::load(&folder.dir);
-    existing.set_flagged(
+    let names = |marked: fn(&crate::folder::FileEntry) -> bool| {
         folder
             .files
             .iter()
-            .filter(|e| e.flagged)
+            .filter(|e| marked(e))
             .map(|e| e.name.clone())
-            .collect(),
-    );
+            .collect()
+    };
+    existing.set_flagged(names(|e| e.flagged));
+    existing.set_rejected(names(|e| e.rejected));
     sidecar::save(&folder.dir, &existing)
 }
 
@@ -489,6 +605,7 @@ mod tests {
                     size: 100,
                     stamp: None,
                     flagged: false,
+                    rejected: false,
                     quality: None,
                     stars: None,
                 })
@@ -904,6 +1021,221 @@ mod tests {
         // macOS has no programmatic restore from the trash; the interface must
         // not offer undo there.
         assert_eq!(undo_supported(), !cfg!(target_os = "macos"));
+    }
+    /// Marks the named files rejected.
+    fn reject(folder: &mut Folder, names: &[&str]) {
+        for entry in &mut folder.files {
+            if names.contains(&entry.name.as_str()) {
+                entry.rejected = true;
+            }
+        }
+    }
+
+    /// The names left in the list.
+    fn names(folder: &Folder) -> Vec<&str> {
+        folder.files.iter().map(|e| e.name.as_str()).collect()
+    }
+
+    #[test]
+    fn rejecting_toggles_and_says_what_it_did() {
+        let mut f = folder(&["a.fits", "b.fits"]);
+        assert_eq!(
+            toggle_reject(&mut f),
+            Some(Outcome::Rejected {
+                name: "a.fits".into(),
+                rejected: true
+            })
+        );
+        assert!(f.files[0].rejected);
+        assert_eq!(
+            toggle_reject(&mut f),
+            Some(Outcome::Rejected {
+                name: "a.fits".into(),
+                rejected: false
+            })
+        );
+        assert!(!f.files[0].rejected);
+    }
+
+    #[test]
+    fn rejecting_with_nothing_selected_does_nothing() {
+        let mut f = folder(&[]);
+        assert_eq!(toggle_reject(&mut f), None);
+    }
+
+    #[test]
+    fn keeping_and_rejecting_take_each_other_off() {
+        let mut f = folder(&["a.fits"]);
+        toggle_flag(&mut f);
+        toggle_reject(&mut f);
+        assert!(
+            f.files[0].rejected && !f.files[0].flagged,
+            "rejecting unkeeps"
+        );
+        toggle_flag(&mut f);
+        assert!(
+            f.files[0].flagged && !f.files[0].rejected,
+            "keeping unrejects"
+        );
+        // Taking a mark off leaves the other as it was: off.
+        toggle_flag(&mut f);
+        assert!(!f.files[0].flagged && !f.files[0].rejected);
+    }
+
+    /// A folder of nine frames alike in background and one far brighter.
+    fn folder_with_an_outlier() -> Folder {
+        let names: Vec<String> = (0..10).map(|i| format!("f{i}.fits")).collect();
+        let refs: Vec<&str> = names.iter().map(String::as_str).collect();
+        let mut f = folder(&refs);
+        for (i, entry) in f.files.iter_mut().enumerate() {
+            #[allow(clippy::cast_precision_loss)]
+            let wobble = (i % 3) as f64;
+            entry.quality = Some(fits_core::Quality {
+                background: if i == 7 { 5000.0 } else { 1000.0 + wobble },
+                noise: 20.0,
+                sharpness: 1.0 + wobble / 100.0,
+            });
+        }
+        f
+    }
+
+    #[test]
+    fn the_frames_that_stand_out_are_rejected_and_named() {
+        let mut f = folder_with_an_outlier();
+        assert_eq!(reject_outliers(&mut f), vec!["f7.fits"]);
+        assert!(f.files[7].rejected);
+        assert_eq!(f.files.iter().filter(|e| e.rejected).count(), 1);
+    }
+
+    #[test]
+    fn a_frame_marked_to_keep_is_not_rejected_for_standing_out() {
+        let mut f = folder_with_an_outlier();
+        f.files[7].flagged = true;
+        assert!(reject_outliers(&mut f).is_empty());
+        assert!(!f.files[7].rejected);
+    }
+
+    #[test]
+    fn rejecting_outliers_again_names_only_what_is_new() {
+        let mut f = folder_with_an_outlier();
+        reject_outliers(&mut f);
+        assert!(reject_outliers(&mut f).is_empty());
+    }
+
+    #[test]
+    fn an_unmeasured_folder_has_no_outliers_to_reject() {
+        let mut f = folder(&["a.fits", "b.fits", "c.fits", "d.fits", "e.fits", "f.fits"]);
+        assert!(reject_outliers(&mut f).is_empty());
+    }
+
+    #[test]
+    fn clearing_takes_every_rejection_off_and_counts_them() {
+        let mut f = folder(&["a.fits", "b.fits", "c.fits"]);
+        reject(&mut f, &["a.fits", "c.fits"]);
+        assert_eq!(clear_rejections(&mut f), 2);
+        assert!(f.files.iter().all(|e| !e.rejected));
+        assert_eq!(clear_rejections(&mut f), 0);
+    }
+
+    #[test]
+    fn trashing_the_rejected_moves_only_those() {
+        let mut f = folder(&["a.fits", "b.fits", "c.fits", "d.fits"]);
+        reject(&mut f, &["b.fits", "d.fits"]);
+        let ops = RecordingOps::default();
+        let done = trash_rejected(&mut f, &ops);
+        assert_eq!(done.moved, vec!["b.fits", "d.fits"]);
+        assert!(done.failed.is_empty());
+        assert_eq!(names(&f), vec!["a.fits", "c.fits"]);
+        assert_eq!(
+            *ops.trashed.borrow(),
+            vec![
+                PathBuf::from("/session/b.fits"),
+                PathBuf::from("/session/d.fits")
+            ]
+        );
+    }
+
+    #[test]
+    fn after_trashing_the_selection_stays_on_the_same_file() {
+        let mut f = folder(&["a.fits", "b.fits", "c.fits", "d.fits"]);
+        f.select(2); // c
+        reject(&mut f, &["a.fits", "b.fits"]);
+        trash_rejected(&mut f, &RecordingOps::default());
+        assert_eq!(f.selected_entry().unwrap().name, "c.fits");
+    }
+
+    #[test]
+    fn a_trashed_selection_moves_on_to_the_next_file_kept() {
+        let mut f = folder(&["a.fits", "b.fits", "c.fits", "d.fits"]);
+        f.select(1); // b
+        reject(&mut f, &["b.fits", "c.fits"]);
+        trash_rejected(&mut f, &RecordingOps::default());
+        assert_eq!(f.selected_entry().unwrap().name, "d.fits");
+    }
+
+    #[test]
+    fn a_trashed_selection_at_the_end_moves_back_to_the_last_file() {
+        let mut f = folder(&["a.fits", "b.fits", "c.fits"]);
+        f.select(2);
+        reject(&mut f, &["b.fits", "c.fits"]);
+        trash_rejected(&mut f, &RecordingOps::default());
+        assert_eq!(f.selected_entry().unwrap().name, "a.fits");
+    }
+
+    #[test]
+    fn trashing_every_file_leaves_nothing_selected() {
+        let mut f = folder(&["a.fits", "b.fits"]);
+        reject(&mut f, &["a.fits", "b.fits"]);
+        trash_rejected(&mut f, &RecordingOps::default());
+        assert!(f.files.is_empty());
+        assert_eq!(f.selected, None);
+    }
+
+    #[test]
+    fn a_frame_that_cannot_be_trashed_stays_listed_and_rejected() {
+        #[derive(Debug)]
+        struct RefusesB;
+        impl FileOps for RefusesB {
+            fn trash(&self, path: &Path) -> Result<(), String> {
+                if path.ends_with("b.fits") {
+                    Err("in use".into())
+                } else {
+                    Ok(())
+                }
+            }
+            fn rename(&self, _: &Path, _: &Path) -> Result<(), String> {
+                Ok(())
+            }
+            fn exists(&self, _: &Path) -> bool {
+                false
+            }
+            fn writable(&self, _: &Path) -> bool {
+                true
+            }
+        }
+        let mut f = folder(&["a.fits", "b.fits", "c.fits"]);
+        reject(&mut f, &["a.fits", "b.fits"]);
+        let done = trash_rejected(&mut f, &RefusesB);
+        assert_eq!(done.moved, vec!["a.fits"]);
+        assert_eq!(
+            done.failed,
+            vec![("b.fits".to_string(), "in use".to_string())]
+        );
+        assert_eq!(names(&f), vec!["b.fits", "c.fits"]);
+        assert!(f.files[0].rejected, "still rejected, to try again");
+    }
+
+    #[test]
+    fn rejections_are_saved_beside_the_keep_flags() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut f = folder(&["a.fits", "b.fits", "c.fits"]);
+        f.dir = dir.path().to_path_buf();
+        f.files[0].flagged = true;
+        reject(&mut f, &["c.fits"]);
+        save_flags(&f).unwrap();
+        let saved = sidecar::load(dir.path());
+        assert_eq!(saved.flagged, vec!["a.fits"]);
+        assert_eq!(saved.rejected, vec!["c.fits"]);
     }
 }
 

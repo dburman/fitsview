@@ -26,6 +26,12 @@ pub struct FileEntry {
     /// Marked to keep. Phase 4 gives this meaning; the column exists now so the
     /// list layout does not change later.
     pub flagged: bool,
+    /// Marked to leave out: of stacks and exports, and of the folder
+    /// altogether when the rejected frames are moved to the trash.
+    ///
+    /// Never set together with `flagged`. The file itself is untouched until
+    /// the user asks for the rejected frames to go.
+    pub rejected: bool,
     /// What its stars look like, once the folder has been measured.
     ///
     /// Separate from `quality` because it costs a hundred times as much to
@@ -177,11 +183,12 @@ pub const MAX_DEPTH: usize = 2;
 pub fn scan_folder(dir: &Path) -> std::io::Result<Folder> {
     let mut files = list_files(dir)?;
 
-    // Keep flags live beside the images, so they survive a restart and travel
-    // with the folder if it is copied elsewhere.
+    // Keep and reject marks live beside the images, so they survive a restart
+    // and travel with the folder if it is copied elsewhere.
     let flags = sidecar::load(dir);
     for entry in &mut files {
         entry.flagged = flags.is_flagged(&entry.name);
+        entry.rejected = !entry.flagged && flags.is_rejected(&entry.name);
     }
 
     let selected = if files.is_empty() { None } else { Some(0) };
@@ -273,6 +280,7 @@ fn collect(root: &Path, dir: &Path, depth: usize, out: &mut Vec<FileEntry>) -> s
             size: metadata.as_ref().map_or(0, std::fs::Metadata::len),
             stamp: metadata.as_ref().and_then(Stamp::of),
             flagged: false,
+            rejected: false,
             quality: None,
             stars: None,
         });
@@ -458,6 +466,44 @@ impl Folder {
         value < range.low || value > range.high
     }
 
+    /// The measures by which `entry` stands out from the rest of the folder,
+    /// in the order [`SortKey::ALL`] lists them; empty when it does not.
+    ///
+    /// Advisory, like [`Folder::is_unusual`]: it is the user who acts on it.
+    #[must_use]
+    pub fn unusual_measures(&self, entry: &FileEntry) -> Vec<SortKey> {
+        self.unusual_ranges()
+            .into_iter()
+            .filter(|(key, range)| self.is_unusual(entry, *key, *range))
+            .map(|(key, _)| key)
+            .collect()
+    }
+
+    /// Every file that stands out by any measure, as indices into the list.
+    #[must_use]
+    pub fn standing_out(&self) -> Vec<usize> {
+        let ranges = self.unusual_ranges();
+        self.files
+            .iter()
+            .enumerate()
+            .filter(|(_, e)| {
+                ranges
+                    .iter()
+                    .any(|(key, range)| self.is_unusual(e, *key, *range))
+            })
+            .map(|(i, _)| i)
+            .collect()
+    }
+
+    /// The usual range of every measure, worked out once.
+    fn unusual_ranges(&self) -> Vec<(SortKey, Option<UsualRange>)> {
+        SortKey::ALL
+            .into_iter()
+            .filter(|&k| k != SortKey::Name)
+            .map(|k| (k, self.usual_range(k)))
+            .collect()
+    }
+
     /// Number of files.
     #[must_use]
     pub fn len(&self) -> usize {
@@ -609,14 +655,17 @@ impl Folder {
                     changes.changed.push(fresh.path.clone());
                     FileEntry {
                         flagged: old.flagged,
+                        rejected: old.rejected,
                         ..fresh
                     }
                 }
                 None => {
                     changes.added.push(fresh.path.clone());
                     let flags = flags.get_or_insert_with(|| sidecar::load(&self.dir));
+                    let flagged = flags.is_flagged(&fresh.name);
                     FileEntry {
-                        flagged: flags.is_flagged(&fresh.name),
+                        flagged,
+                        rejected: !flagged && flags.is_rejected(&fresh.name),
                         ..fresh
                     }
                 }
@@ -800,6 +849,73 @@ mod tests {
     }
 
     #[test]
+    fn reject_marks_are_read_back_on_opening() {
+        let dir = folder_with(&["a.fits", "b.fits", "c.fits"]);
+        let mut saved = sidecar::Sidecar::default();
+        saved.set_rejected(vec!["b.fits".into()]);
+        sidecar::save(dir.path(), &saved).unwrap();
+
+        let f = scan_folder(dir.path()).unwrap();
+        let rejected: Vec<bool> = f.files.iter().map(|e| e.rejected).collect();
+        assert_eq!(rejected, vec![false, true, false]);
+    }
+
+    #[test]
+    fn a_file_both_kept_and_rejected_on_disk_is_kept() {
+        // This version never writes both, but a sidecar edited by hand or
+        // merged from two copies could. Keeping is the safe reading: a frame
+        // wrongly kept costs a moment, one wrongly thrown away costs a frame.
+        let dir = folder_with(&["a.fits"]);
+        let mut saved = sidecar::Sidecar::default();
+        saved.set_flagged(vec!["a.fits".into()]);
+        saved.set_rejected(vec!["a.fits".into()]);
+        sidecar::save(dir.path(), &saved).unwrap();
+
+        let f = scan_folder(dir.path()).unwrap();
+        assert!(f.files[0].flagged);
+        assert!(!f.files[0].rejected);
+    }
+
+    #[test]
+    fn a_rejected_file_stays_rejected_through_a_rescan() {
+        let dir = folder_with(&["a.fits", "b.fits"]);
+        let mut f = scan_folder(dir.path()).unwrap();
+        f.files[1].rejected = true;
+        // b is rewritten, and c arrives already rejected on disk.
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        let spec = SyntheticSpec::new(3, 3, 16);
+        write_synthetic(dir.path(), "b.fits", &spec, &[1.0; 9]).unwrap();
+        write_synthetic(dir.path(), "c.fits", &spec, &[1.0; 9]).unwrap();
+        let mut saved = sidecar::Sidecar::default();
+        saved.set_rejected(vec!["c.fits".into()]);
+        sidecar::save(dir.path(), &saved).unwrap();
+
+        f.rescan().unwrap();
+        let by = |name: &str| f.files.iter().find(|e| e.name == name).unwrap();
+        assert!(!by("a.fits").rejected);
+        assert!(by("b.fits").rejected, "the mark is the user's, and stays");
+        assert!(by("c.fits").rejected);
+    }
+
+    #[test]
+    fn the_measures_a_frame_stands_out_by_are_named() {
+        let mut f = fake(10);
+        for (i, entry) in f.files.iter_mut().enumerate() {
+            #[allow(clippy::cast_precision_loss)]
+            let wobble = (i % 3) as f64;
+            entry.quality = Some(Quality {
+                background: if i == 4 { 9000.0 } else { 1000.0 + wobble },
+                noise: 20.0,
+                sharpness: if i == 6 { 0.1 } else { 1.0 + wobble / 100.0 },
+            });
+        }
+        assert_eq!(f.unusual_measures(&f.files[4]), vec![SortKey::Background]);
+        assert_eq!(f.unusual_measures(&f.files[6]), vec![SortKey::Sharpness]);
+        assert!(f.unusual_measures(&f.files[0]).is_empty());
+        assert_eq!(f.standing_out(), vec![4, 6]);
+    }
+
+    #[test]
     fn files_are_listed_in_natural_order() {
         let dir = folder_with(&[
             "light_10.fits",
@@ -943,6 +1059,7 @@ mod tests {
                     size: 100,
                     stamp: None,
                     flagged: false,
+                    rejected: false,
                     quality: None,
                     stars: None,
                 })

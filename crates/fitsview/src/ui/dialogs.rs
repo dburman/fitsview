@@ -15,6 +15,9 @@ pub fn show(ui: &mut Ui, model: &Model) -> Vec<Action> {
         Pending::DeleteConfirm { name, flagged } => {
             actions.extend(delete_confirm(ui, name, *flagged));
         }
+        Pending::TrashRejected { count, names } => {
+            actions.extend(trash_rejected_confirm(ui, *count, names));
+        }
         Pending::Rename { text, problem } => {
             actions.extend(rename_editor(ui, text, problem.as_deref()));
         }
@@ -65,6 +68,51 @@ fn delete_confirm(ui: &mut Ui, name: &str, flagged: bool) -> Vec<Action> {
 
         // Escape cancels. Return deliberately does nothing: confirming a delete
         // must be a decision, not the tail end of a burst of keystrokes.
+        if ui.input(|i| i.key_pressed(Key::Escape)) {
+            actions.push(Action::Cancel);
+        }
+    });
+
+    actions
+}
+
+/// Asks before moving every rejected frame to the trash.
+fn trash_rejected_confirm(ui: &mut Ui, count: usize, names: &[String]) -> Vec<Action> {
+    let mut actions = Vec::new();
+
+    Modal::new("trash-rejected-confirm".into()).show(ui.ctx(), |ui| {
+        ui.set_min_width(380.0);
+        ui.heading(if count == 1 {
+            "Move the rejected frame to the trash?".to_string()
+        } else {
+            format!("Move {count} rejected frames to the trash?")
+        });
+        ui.add_space(6.0);
+
+        for name in names {
+            ui.label(RichText::new(name).monospace());
+        }
+        if count > names.len() {
+            ui.label(RichText::new(format!("and {} more", count - names.len())).weak());
+        }
+        ui.add_space(4.0);
+        ui.label(
+            RichText::new("Frames marked to keep are never rejected, so none of these is one.")
+                .weak(),
+        );
+        ui.add_space(12.0);
+
+        ui.horizontal(|ui| {
+            // Cancel first, as for a single delete, so a stray Return does not
+            // throw away a night's rejects.
+            if ui.button("Cancel").clicked() {
+                actions.push(Action::Cancel);
+            }
+            if ui.button("Move to trash").clicked() {
+                actions.push(Action::ConfirmTrashRejected);
+            }
+        });
+
         if ui.input(|i| i.key_pressed(Key::Escape)) {
             actions.push(Action::Cancel);
         }

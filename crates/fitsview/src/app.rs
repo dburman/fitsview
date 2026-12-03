@@ -40,6 +40,12 @@ use crate::watch::{self, Watcher};
 /// compete with the capture software writing it.
 const RETRY_ARRIVING: std::time::Duration = std::time::Duration::from_millis(750);
 
+/// How many names the confirmation before trashing the rejected frames lists.
+const PREVIEW_NAMES: usize = 8;
+
+/// How much one press of `+` or `-` changes the zoom: two presses double it.
+const KEY_ZOOM_STEP: f32 = std::f32::consts::SQRT_2;
+
 /// How often the window wakes to take in what the folder watcher found.
 ///
 /// Well inside the watcher's own interval, so a frame appears within moments
@@ -122,6 +128,14 @@ pub enum Action {
     ActualSize,
     /// Move the image by a screen-space delta.
     Pan(Vec2),
+    /// Zoom in one step about the middle of the window, for the keyboard.
+    ZoomIn,
+    /// Zoom out one step about the middle of the window.
+    ZoomOut,
+    /// Go back to the frame viewed before this one, and again to return:
+    /// flipping between two frames at the same zoom and pan is how a change
+    /// between them — focus drifting, a trail, a cloud — is seen.
+    FlipToPrevious,
     /// Zoom by `factor` while keeping `anchor` fixed.
     ZoomAt {
         /// Screen position to keep fixed.
@@ -131,6 +145,20 @@ pub enum Action {
     },
     /// Turn the selected file's keep flag on or off.
     ToggleFlag,
+    /// Mark the selected file to reject, or take the mark off. A rejected
+    /// frame is left out of stacks and exports, and nothing happens to the
+    /// file until the rejected frames are moved to the trash.
+    ToggleReject,
+    /// Mark to reject every frame that stands out from the rest of the folder
+    /// by any measure, except those marked to keep.
+    RejectOutliers,
+    /// Take the mark off every rejected frame.
+    ClearRejections,
+    /// Ask to move every rejected frame to the trash. Always asks first.
+    RequestTrashRejected,
+    /// Move every rejected frame to the trash. Only reached from the
+    /// confirmation.
+    ConfirmTrashRejected,
     /// Ask to delete the selected file. Opens a confirmation if one is needed.
     RequestDelete,
     /// Delete without asking. Only reached from the confirmation dialog.
@@ -244,6 +272,14 @@ pub enum Pending {
         name: String,
         /// Whether it carries a keep flag, which changes the wording.
         flagged: bool,
+    },
+    /// Waiting for the user to confirm moving the rejected frames to the
+    /// trash.
+    TrashRejected {
+        /// How many there are.
+        count: usize,
+        /// The first few of their names, to show what is about to go.
+        names: Vec<String>,
     },
     /// Renaming, with the text typed so far.
     Rename {
@@ -553,6 +589,12 @@ pub struct Model {
     pub show_filelist: bool,
     /// Where the pointer is, when it is over the image.
     pub pointer: Option<Pos2>,
+    /// The file selected now, as last displayed, so that a change of
+    /// selection can tell what it is changing from.
+    viewing: Option<PathBuf>,
+    /// The file selected before it, which [`Action::FlipToPrevious`] goes back
+    /// to.
+    pub viewed_before: Option<PathBuf>,
     /// Set for one frame after the keyboard moves the selection, so the list
     /// scrolls to follow it. Clicking a row must not scroll it under the
     /// pointer, which is why this is not simply always on.
@@ -607,6 +649,9 @@ pub struct Model {
     pub library_plan: Vec<(masters::Group, masters::Plan)>,
     /// That being worked out, off the interface thread.
     plan_reading: Option<mpsc::Receiver<Vec<(masters::Group, masters::Plan)>>>,
+    /// How many rejected frames the running stack or export left out, for its
+    /// closing message.
+    left_out: usize,
     /// What the last stack or export said of its calibration, a line each.
     pub calibration_report: Vec<String>,
     /// The room a stack is given, in bytes, in place of asking the system.
@@ -692,6 +737,8 @@ impl Model {
             show_help: false,
             sort_key: SortKey::default(),
             pointer: None,
+            viewing: None,
+            viewed_before: None,
             show_filelist: true,
             scroll_to_selection: false,
             stars_enabled: false,
@@ -716,6 +763,7 @@ impl Model {
             library_plan: Vec::new(),
             plan_reading: None,
             calibration_report: Vec::new(),
+            left_out: 0,
             watch_interval: watch::INTERVAL,
             fresh: HashSet::new(),
             measuring_fresh: HashSet::new(),
@@ -785,12 +833,28 @@ impl Model {
                     self.view.pan(delta);
                 }
             }
+            Action::ZoomIn | Action::ZoomOut => {
+                if self.loaded.is_some() {
+                    let factor = if action == Action::ZoomIn {
+                        KEY_ZOOM_STEP
+                    } else {
+                        1.0 / KEY_ZOOM_STEP
+                    };
+                    self.view.zoom_about(self.viewport.center(), factor);
+                }
+            }
+            Action::FlipToPrevious => self.flip_to_previous(),
             Action::ZoomAt { anchor, factor } => {
                 if self.loaded.is_some() {
                     self.view.zoom_about(anchor, factor);
                 }
             }
             Action::ToggleFlag => self.toggle_flag(),
+            Action::ToggleReject => self.toggle_reject(),
+            Action::RejectOutliers => self.reject_outliers(),
+            Action::ClearRejections => self.clear_rejections(),
+            Action::RequestTrashRejected => self.request_trash_rejected(),
+            Action::ConfirmTrashRejected => self.trash_rejected(),
             Action::RequestDelete => self.request_delete(),
             Action::ConfirmDelete => self.delete_now(),
             Action::BeginRename => self.begin_rename(),
@@ -1009,6 +1073,31 @@ impl Model {
         }
     }
 
+    /// Selects the frame viewed before this one.
+    ///
+    /// The zoom and pan stay where they are, as they do for any step between
+    /// frames of the same size, so the two can be compared corner for corner.
+    fn flip_to_previous(&mut self) {
+        let Some(before) = self.viewed_before.clone() else {
+            if self.folder.is_some() {
+                self.toast = Some(Toast::new("No other frame viewed yet"));
+            }
+            return;
+        };
+        let mut found = false;
+        self.move_selection(|f| found = f.select_path(&before));
+        if found {
+            self.scroll_to_selection = true;
+        } else {
+            self.viewed_before = None;
+            let name = before.file_name().unwrap_or(before.as_os_str());
+            self.toast = Some(Toast::new(format!(
+                "{} is no longer in the folder",
+                name.to_string_lossy()
+            )));
+        }
+    }
+
     /// Turns the selected file's keep flag on or off and records it.
     fn toggle_flag(&mut self) {
         let Some(folder) = self.folder.as_mut() else {
@@ -1017,23 +1106,176 @@ impl Model {
         let Some(Outcome::Flagged { name, flagged }) = actions::toggle_flag(folder) else {
             return;
         };
-        if self.read_only {
-            // The flag still applies to this session, which is worth having
-            // while culling; it simply cannot be written beside the images.
-            self.error = Some(format!(
-                "{} Marks made now apply to this session only.",
-                actions::read_only_message(&folder.dir)
-            ));
-        } else if let Err(e) = actions::save_flags(folder) {
-            // The flag is set in memory either way; say so rather than
-            // pretending it will survive a restart.
-            self.error = Some(format!("Could not save flags: {e}"));
-        }
+        self.save_marks();
         self.toast = Some(Toast::new(if flagged {
             format!("Keeping {name}")
         } else {
             format!("No longer keeping {name}")
         }));
+    }
+
+    /// Writes the folder's marks beside its frames, or says why they could
+    /// not be.
+    ///
+    /// On a read-only volume the marks still apply for as long as the folder
+    /// is open, which is worth having while culling; they simply cannot be
+    /// written beside the images.
+    fn save_marks(&mut self) {
+        let Some(folder) = self.folder.as_ref() else {
+            return;
+        };
+        if self.read_only {
+            self.error = Some(format!(
+                "{} Marks made now apply to this session only.",
+                actions::read_only_message(&folder.dir)
+            ));
+        } else if let Err(e) = actions::save_flags(folder) {
+            // Set in memory either way; say so rather than pretending it will
+            // survive a restart.
+            self.error = Some(format!("Could not save marks: {e}"));
+        }
+    }
+
+    /// Marks the selected file to reject, or takes the mark off, and records
+    /// it.
+    fn toggle_reject(&mut self) {
+        let Some(folder) = self.folder.as_mut() else {
+            return;
+        };
+        let Some(Outcome::Rejected { name, rejected }) = actions::toggle_reject(folder) else {
+            return;
+        };
+        self.save_marks();
+        self.toast = Some(Toast::new(if rejected {
+            format!("Rejected {name}: left out of stacks and exports")
+        } else {
+            format!("{name} no longer rejected")
+        }));
+    }
+
+    /// Marks to reject every frame that stands out, and says how many.
+    fn reject_outliers(&mut self) {
+        let Some(folder) = self.folder.as_mut() else {
+            return;
+        };
+        let names = actions::reject_outliers(folder);
+        let measured = folder.measured() > 0;
+        if !names.is_empty() {
+            self.save_marks();
+        }
+        self.toast = Some(Toast::new(match names.len() {
+            0 if !measured => {
+                "Measure the folder first, to find the frames that stand out".to_string()
+            }
+            0 => "No frames stand out that are not already rejected or kept".to_string(),
+            1 => format!("Rejected {}, which stands out", names[0]),
+            n => format!("Rejected {n} frames that stand out"),
+        }));
+    }
+
+    /// Takes the mark off every rejected frame.
+    fn clear_rejections(&mut self) {
+        let Some(folder) = self.folder.as_mut() else {
+            return;
+        };
+        let cleared = actions::clear_rejections(folder);
+        if cleared > 0 {
+            self.save_marks();
+        }
+        self.toast = Some(Toast::new(match cleared {
+            0 => "Nothing was rejected".to_string(),
+            1 => "1 frame no longer rejected".to_string(),
+            n => format!("{n} frames no longer rejected"),
+        }));
+    }
+
+    /// How many frames in the open folder are marked to reject.
+    #[must_use]
+    pub fn rejected_count(&self) -> usize {
+        self.folder
+            .as_ref()
+            .map_or(0, |f| f.files.iter().filter(|e| e.rejected).count())
+    }
+
+    /// Asks before moving the rejected frames to the trash. Always: it is
+    /// many files at once, chosen in part by measurement.
+    fn request_trash_rejected(&mut self) {
+        let Some(folder) = self.folder.as_ref() else {
+            return;
+        };
+        if self.read_only {
+            self.error = Some(actions::read_only_message(&folder.dir));
+            return;
+        }
+        let rejected: Vec<String> = folder
+            .files
+            .iter()
+            .filter(|e| e.rejected)
+            .map(|e| e.name.clone())
+            .collect();
+        if rejected.is_empty() {
+            self.toast = Some(Toast::new("Nothing is rejected"));
+            return;
+        }
+        self.pending = Pending::TrashRejected {
+            count: rejected.len(),
+            names: rejected.into_iter().take(PREVIEW_NAMES).collect(),
+        };
+    }
+
+    /// Moves the rejected frames to the trash. The confirmation has happened.
+    fn trash_rejected(&mut self) {
+        self.pending = Pending::None;
+        let Some(folder) = self.folder.as_mut() else {
+            return;
+        };
+        if self.read_only {
+            self.error = Some(actions::read_only_message(&folder.dir));
+            return;
+        }
+        let rejected: Vec<(String, PathBuf)> = folder
+            .files
+            .iter()
+            .filter(|e| e.rejected)
+            .map(|e| (e.name.clone(), e.path.clone()))
+            .collect();
+        let done = actions::trash_rejected(folder, self.ops.as_ref());
+        // The names of frames that have gone are no longer worth keeping.
+        self.save_marks();
+        // Nor are the frames themselves, decoded and waiting in memory.
+        for (_, path) in rejected.iter().filter(|(n, _)| done.moved.contains(n)) {
+            self.loader.cache_mut().remove(path);
+            self.calibrated.remove(path);
+            self.fresh.remove(path);
+        }
+        let hint = if actions::undo_supported() {
+            " — restore them from the trash"
+        } else {
+            ""
+        };
+        match done.moved.len() {
+            0 => {}
+            1 => {
+                self.toast = Some(Toast::new(format!(
+                    "Moved {} to the trash{hint}",
+                    done.moved[0]
+                )));
+            }
+            n => {
+                self.toast = Some(Toast::new(format!(
+                    "Moved {n} rejected frames to the trash{hint}"
+                )));
+            }
+        }
+        if let Some((name, reason)) = done.failed.first() {
+            self.error = Some(match done.failed.len() {
+                1 => format!("Could not move {name} to the trash: {reason}"),
+                n => format!("Could not move {n} frames to the trash, {name}: {reason}"),
+            });
+        }
+        if !done.moved.is_empty() {
+            self.after_list_changed();
+        }
     }
 
     /// Deletes, or asks first when the file is flagged or the user has asked to
@@ -1387,18 +1629,51 @@ impl Model {
         changed
     }
 
+    /// The frames a stack or an export works from: every one in the folder
+    /// but those marked to reject.
+    ///
+    /// `None`, having said why, when that leaves nothing. Records how many
+    /// were left out, so that the job's message can say so when it finishes.
+    fn frames_to_use(&mut self) -> Option<Vec<PathBuf>> {
+        let folder = self.folder.as_ref()?;
+        if folder.is_empty() {
+            return None;
+        }
+        let paths: Vec<PathBuf> = folder
+            .files
+            .iter()
+            .filter(|e| !e.rejected)
+            .map(|e| e.path.clone())
+            .collect();
+        if paths.is_empty() {
+            self.error = Some("Every frame in the folder is rejected".to_string());
+            return None;
+        }
+        self.left_out = folder.len() - paths.len();
+        Some(paths)
+    }
+
+    /// What to add to a job's closing message about the rejected frames it
+    /// left out, if it left any out.
+    fn left_out_note(&self) -> String {
+        match self.left_out {
+            0 => String::new(),
+            1 => "; 1 rejected frame left out".to_string(),
+            n => format!("; {n} rejected frames left out"),
+        }
+    }
+
     /// Starts writing calibrated copies of the folder.
     fn start_export(&mut self, directory: PathBuf) {
         if self.job.is_some() {
             return;
         }
+        let Some(paths) = self.frames_to_use() else {
+            return;
+        };
         let Some(folder) = self.folder.as_ref() else {
             return;
         };
-        if folder.is_empty() {
-            return;
-        }
-        let paths: Vec<PathBuf> = folder.files.iter().map(|e| e.path.clone()).collect();
         self.job = Some(Job::export(
             paths,
             self.calibration.dark.clone(),
@@ -1418,14 +1693,9 @@ impl Model {
         if self.job.is_some() {
             return;
         }
-        let Some(folder) = self.folder.as_ref() else {
+        let Some(paths) = self.frames_to_use() else {
             return;
         };
-        if folder.is_empty() {
-            return;
-        }
-
-        let paths: Vec<PathBuf> = folder.files.iter().map(|e| e.path.clone()).collect();
         // What the viewer holds stays while the stack runs, so it comes out of
         // the room the stack has.
         let held = (self.loader.cache().bytes() + self.calibrated.bytes()) as u64;
@@ -1619,6 +1889,7 @@ impl Model {
                                     if lacking == 1 { "" } else { "s" }
                                 ));
                             }
+                            skipped.push_str(&self.left_out_note());
                             format!(
                                 "Stacked {frames} frames into {} file{}{skipped}",
                                 stacks.len(),
@@ -1661,9 +1932,10 @@ impl Model {
                     };
                     self.calibration_report = missing;
                     self.toast = Some(Toast::new(format!(
-                        "Wrote {written} file{} to {}{left_out}{numbered}{lacking}",
+                        "Wrote {written} file{} to {}{left_out}{numbered}{lacking}{}",
                         if written == 1 { "" } else { "s" },
-                        directory.display()
+                        directory.display(),
+                        self.left_out_note()
                     )));
                 }
                 jobs::Update::Cancelled => self.toast = Some(Toast::new("Stopped")),
@@ -1866,6 +2138,9 @@ impl Model {
                 self.loader.reset();
                 self.forget_prepared();
                 self.fresh.clear();
+                // A frame of another folder is not one to flip back to.
+                self.viewing = None;
+                self.viewed_before = None;
                 self.watcher = Some(Watcher::start(
                     dir.clone(),
                     &folder.files,
@@ -2005,21 +2280,15 @@ impl Model {
     /// from the rest of the folder.
     fn standing_out(&self, paths: &HashSet<PathBuf>) -> Option<String> {
         let folder = self.folder.as_ref()?;
-        let ranges: Vec<_> = SortKey::ALL
-            .into_iter()
-            .filter(|&k| k != SortKey::Name)
-            .map(|k| (k, folder.usual_range(k)))
-            .collect();
-
         let mut noted: Vec<(String, Vec<&str>)> = folder
             .files
             .iter()
             .filter(|e| paths.contains(&e.path))
             .filter_map(|e| {
-                let unusual: Vec<&str> = ranges
-                    .iter()
-                    .filter(|(k, range)| folder.is_unusual(e, *k, *range))
-                    .map(|(k, _)| k.label())
+                let unusual: Vec<&str> = folder
+                    .unusual_measures(e)
+                    .into_iter()
+                    .map(SortKey::label)
                     .collect();
                 (!unusual.is_empty()).then(|| (e.file_name().to_string(), unusual))
             })
@@ -2051,7 +2320,7 @@ impl Model {
     fn show_selection(&mut self) {
         // Take what is needed from the folder up front, so the borrow ends
         // before anything mutates the model.
-        let Some((path, wanted)) = self
+        let Some((path, mut wanted)) = self
             .folder
             .as_ref()
             .map(|f| (f.selected_path().map(Path::to_path_buf), f.prefetch_paths()))
@@ -2064,6 +2333,27 @@ impl Model {
             self.arriving = None;
             return;
         };
+        // Remember what is being left, to flip back to. A file that has gone —
+        // deleted, or renamed to something else — is not.
+        if self.viewing.as_ref() != Some(&path) {
+            let left = self.viewing.replace(path.clone());
+            let still_there = |p: &PathBuf| {
+                self.folder
+                    .as_ref()
+                    .is_some_and(|f| f.files.iter().any(|e| &e.path == p))
+            };
+            if let Some(left) = left.filter(still_there) {
+                self.viewed_before = Some(left);
+            }
+        }
+        // Kept in memory too, last of all, so that flipping back is instant
+        // however far away in the list it is.
+        if let Some(before) = self.viewed_before.as_ref() {
+            if !wanted.contains(before) {
+                wanted.push(before.clone());
+            }
+        }
+
         // Moving to another file stops the wait for this one; staying on it is
         // how the wait asks again.
         if self.arriving.as_ref().is_some_and(|(p, _)| *p != path) {
@@ -6639,5 +6929,424 @@ mod tests {
     fn polling_with_nothing_outstanding_reports_no_change() {
         let mut m = Model::new();
         assert!(!m.poll());
+    }
+
+    /// The name of the selected file.
+    fn selected_name(m: &Model) -> String {
+        m.folder
+            .as_ref()
+            .and_then(Folder::selected_entry)
+            .map(|e| e.name.clone())
+            .unwrap_or_default()
+    }
+
+    #[test]
+    fn keyboard_zoom_steps_about_the_middle_of_the_window() {
+        let dir = folder_of(1, 100, 80);
+        let mut m = Model::new();
+        m.handle(Action::Open(dir.path().to_path_buf()));
+        settle(&mut m);
+        m.set_viewport(viewport());
+        let start = m.view.zoom;
+        let centre = viewport().center();
+        let under_centre = m.view.screen_to_image(centre);
+
+        m.handle(Action::ZoomIn);
+        assert!((m.view.zoom / start - std::f32::consts::SQRT_2).abs() < 1e-4);
+        let moved = m.view.screen_to_image(centre) - under_centre;
+        assert!(
+            moved.length() < 1e-3,
+            "the middle should stay put, moved {moved:?}"
+        );
+
+        m.handle(Action::ZoomIn);
+        assert!(
+            (m.view.zoom / start - 2.0).abs() < 1e-4,
+            "two steps double it"
+        );
+        m.handle(Action::ZoomOut);
+        m.handle(Action::ZoomOut);
+        assert!((m.view.zoom - start).abs() < 1e-4, "and back again");
+    }
+
+    #[test]
+    fn keyboard_zoom_does_nothing_without_an_image() {
+        let mut m = Model::new();
+        let before = m.view;
+        m.handle(Action::ZoomIn);
+        m.handle(Action::ZoomOut);
+        assert_eq!(m.view, before);
+    }
+
+    #[test]
+    fn flipping_goes_back_to_the_frame_viewed_before_and_returns() {
+        let dir = folder_of(5, 10, 10);
+        let mut m = Model::new();
+        m.handle(Action::Open(dir.path().to_path_buf()));
+        settle(&mut m);
+        m.handle(Action::LastFile);
+        settle(&mut m);
+        assert_eq!(selected_name(&m), "light_5.fits");
+
+        m.handle(Action::FlipToPrevious);
+        settle(&mut m);
+        assert_eq!(selected_name(&m), "light_1.fits");
+        assert!(m.loaded.as_ref().unwrap().path.ends_with("light_1.fits"));
+
+        m.handle(Action::FlipToPrevious);
+        settle(&mut m);
+        assert_eq!(selected_name(&m), "light_5.fits", "flipping again returns");
+    }
+
+    #[test]
+    fn flipping_back_is_instant() {
+        // The point of flipping is to see the difference between two frames,
+        // which a pause for loading in between would hide.
+        let dir = folder_of(12, 10, 10);
+        let mut m = Model::new();
+        m.handle(Action::Open(dir.path().to_path_buf()));
+        settle(&mut m);
+        m.handle(Action::LastFile);
+        settle(&mut m);
+
+        m.handle(Action::FlipToPrevious);
+        assert!(
+            !m.loading,
+            "the frame flipped back to should already be in memory"
+        );
+        assert!(m.loaded.as_ref().unwrap().path.ends_with("light_1.fits"));
+    }
+
+    #[test]
+    fn flipping_keeps_the_zoom_and_pan() {
+        let dir = folder_of(3, 40, 30);
+        let mut m = Model::new();
+        m.handle(Action::Open(dir.path().to_path_buf()));
+        settle(&mut m);
+        m.set_viewport(viewport());
+        m.handle(Action::NextFile);
+        settle(&mut m);
+        m.set_viewport(viewport());
+        m.handle(Action::ZoomIn);
+        m.handle(Action::Pan(Vec2::new(17.0, -9.0)));
+        let view = m.view;
+
+        m.handle(Action::FlipToPrevious);
+        settle(&mut m);
+        m.set_viewport(viewport());
+        assert_eq!(selected_name(&m), "light_1.fits");
+        assert_eq!(m.view, view, "the same corner of both frames stays in view");
+    }
+
+    #[test]
+    fn with_nothing_viewed_before_flipping_says_so() {
+        let dir = folder_of(3, 10, 10);
+        let mut m = Model::new();
+        m.handle(Action::Open(dir.path().to_path_buf()));
+        settle(&mut m);
+        m.handle(Action::FlipToPrevious);
+        assert_eq!(selected_name(&m), "light_1.fits");
+        assert!(m
+            .toast
+            .as_ref()
+            .is_some_and(|t| t.text.contains("No other frame")));
+    }
+
+    #[test]
+    fn a_deleted_frame_is_never_what_is_flipped_back_to() {
+        let dir = folder_of(5, 10, 10);
+        let (mut m, _spy) = model_over(dir.path());
+        m.handle(Action::NextFile);
+        settle(&mut m);
+        m.handle(Action::NextFile);
+        settle(&mut m);
+        // On light_3, having come from light_2. Deleting it lands on light_4.
+        m.handle(Action::ConfirmDelete);
+        settle(&mut m);
+        assert_eq!(selected_name(&m), "light_4.fits");
+
+        m.handle(Action::FlipToPrevious);
+        settle(&mut m);
+        assert_eq!(selected_name(&m), "light_2.fits");
+    }
+
+    #[test]
+    fn a_frame_gone_from_the_folder_is_reported_rather_than_flipped_to() {
+        let dir = folder_of(3, 10, 10);
+        let mut m = Model::new();
+        m.handle(Action::Open(dir.path().to_path_buf()));
+        settle(&mut m);
+        m.handle(Action::LastFile);
+        settle(&mut m);
+        std::fs::remove_file(dir.path().join("light_1.fits")).unwrap();
+        m.handle(Action::Rescan);
+        settle(&mut m);
+
+        m.handle(Action::FlipToPrevious);
+        assert_eq!(selected_name(&m), "light_3.fits");
+        assert!(m
+            .toast
+            .as_ref()
+            .is_some_and(|t| t.text.contains("no longer in the folder")));
+        assert_eq!(m.viewed_before, None);
+    }
+
+    #[test]
+    fn opening_another_folder_forgets_the_frame_to_flip_back_to() {
+        let first = folder_of(3, 10, 10);
+        let second = folder_of(3, 10, 10);
+        let mut m = Model::new();
+        m.handle(Action::Open(first.path().to_path_buf()));
+        settle(&mut m);
+        m.handle(Action::LastFile);
+        settle(&mut m);
+        assert!(m.viewed_before.is_some());
+
+        m.handle(Action::Open(second.path().to_path_buf()));
+        settle(&mut m);
+        assert_eq!(m.viewed_before, None);
+    }
+
+    /// Selects the file named `name` and marks it to reject.
+    fn reject_named(m: &mut Model, name: &str) {
+        let index = m
+            .folder
+            .as_ref()
+            .unwrap()
+            .files
+            .iter()
+            .position(|e| e.name == name)
+            .unwrap();
+        m.handle(Action::Select(index));
+        settle(m);
+        m.handle(Action::ToggleReject);
+    }
+
+    #[test]
+    fn a_rejected_frame_survives_reopening_the_folder() {
+        let dir = folder_of(3, 10, 10);
+        let (mut m, _spy) = model_over(dir.path());
+        reject_named(&mut m, "light_2.fits");
+        assert!(m.folder.as_ref().unwrap().files[1].rejected);
+        assert!(m
+            .toast
+            .as_ref()
+            .is_some_and(|t| t.text.contains("Rejected")));
+        assert_eq!(m.rejected_count(), 1);
+
+        let (again, _spy) = model_over(dir.path());
+        let rejected: Vec<bool> = again
+            .folder
+            .as_ref()
+            .unwrap()
+            .files
+            .iter()
+            .map(|e| e.rejected)
+            .collect();
+        assert_eq!(rejected, vec![false, true, false]);
+    }
+
+    #[test]
+    fn rejected_frames_are_left_out_of_an_export_and_it_says_so() {
+        let dir = folder_of(4, 10, 10);
+        let out = tempfile::tempdir().unwrap();
+        let (mut m, _spy) = model_over(dir.path());
+        reject_named(&mut m, "light_2.fits");
+        reject_named(&mut m, "light_4.fits");
+
+        m.handle(Action::StartExport(out.path().to_path_buf()));
+        finish_job(&mut m);
+
+        let mut written: Vec<String> = std::fs::read_dir(out.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        written.sort();
+        assert_eq!(written, vec!["light_1_cal.fits", "light_3_cal.fits"]);
+        let said = m.toast.map(|t| t.text).unwrap_or_default();
+        assert!(said.contains("2 rejected frames left out"), "{said}");
+    }
+
+    #[test]
+    fn a_stack_works_from_the_frames_not_rejected() {
+        let dir = folder_of(4, 10, 10);
+        let (mut m, _spy) = model_over(dir.path());
+        reject_named(&mut m, "light_3.fits");
+        let frames = m.frames_to_use().unwrap();
+        let names: Vec<_> = frames
+            .iter()
+            .map(|p| p.file_name().unwrap().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(names, vec!["light_1.fits", "light_2.fits", "light_4.fits"]);
+        assert_eq!(m.left_out_note(), "; 1 rejected frame left out");
+    }
+
+    #[test]
+    fn with_every_frame_rejected_nothing_is_stacked_and_it_says_why() {
+        let dir = folder_of(2, 10, 10);
+        let (mut m, _spy) = model_over(dir.path());
+        reject_named(&mut m, "light_1.fits");
+        reject_named(&mut m, "light_2.fits");
+        m.handle(Action::StackFolder);
+        assert!(m.job.is_none());
+        assert!(m.error.as_ref().is_some_and(|e| e.contains("Every frame")));
+    }
+
+    #[test]
+    fn a_job_with_nothing_rejected_says_nothing_about_rejecting() {
+        let dir = folder_of(2, 10, 10);
+        let out = tempfile::tempdir().unwrap();
+        let (mut m, _spy) = model_over(dir.path());
+        m.handle(Action::StartExport(out.path().to_path_buf()));
+        finish_job(&mut m);
+        let said = m.toast.map(|t| t.text).unwrap_or_default();
+        assert!(!said.contains("rejected"), "{said}");
+    }
+
+    /// Gives the folder's frames backgrounds alike but for `light_3`.
+    fn measure_with_one_outlier(m: &mut Model) {
+        let folder = m.folder.as_mut().unwrap();
+        for (i, entry) in folder.files.iter_mut().enumerate() {
+            #[allow(clippy::cast_precision_loss)]
+            let wobble = (i % 3) as f64;
+            entry.quality = Some(fits_core::Quality {
+                background: if entry.name == "light_3.fits" {
+                    9000.0
+                } else {
+                    1000.0 + wobble
+                },
+                noise: 20.0,
+                sharpness: 1.0 + wobble / 100.0,
+            });
+        }
+    }
+
+    #[test]
+    fn the_frames_that_stand_out_can_be_rejected_in_one_go() {
+        let dir = folder_of(8, 10, 10);
+        let (mut m, _spy) = model_over(dir.path());
+        measure_with_one_outlier(&mut m);
+        m.handle(Action::RejectOutliers);
+        assert_eq!(m.rejected_count(), 1);
+        assert!(m.toast.as_ref().is_some_and(|t| t.text.contains("light_3")));
+        // And written down, like a rejection by hand.
+        assert_eq!(sidecar::load(dir.path()).rejected, vec!["light_3.fits"]);
+    }
+
+    #[test]
+    fn rejecting_outliers_before_measuring_says_to_measure() {
+        let dir = folder_of(8, 10, 10);
+        let (mut m, _spy) = model_over(dir.path());
+        // Opening measures the frame on screen; forget that, as though the
+        // folder had never been looked at.
+        for entry in &mut m.folder.as_mut().unwrap().files {
+            entry.quality = None;
+        }
+        m.handle(Action::RejectOutliers);
+        assert_eq!(m.rejected_count(), 0);
+        assert!(m.toast.as_ref().is_some_and(|t| t.text.contains("Measure")));
+    }
+
+    #[test]
+    fn every_rejection_can_be_cleared_at_once() {
+        let dir = folder_of(4, 10, 10);
+        let (mut m, _spy) = model_over(dir.path());
+        reject_named(&mut m, "light_1.fits");
+        reject_named(&mut m, "light_4.fits");
+        m.handle(Action::ClearRejections);
+        assert_eq!(m.rejected_count(), 0);
+        assert!(sidecar::load(dir.path()).rejected.is_empty());
+    }
+
+    #[test]
+    fn the_rejected_frames_go_to_the_trash_only_once_confirmed() {
+        let dir = folder_of(4, 10, 10);
+        let (mut m, spy) = model_over(dir.path());
+        reject_named(&mut m, "light_2.fits");
+        reject_named(&mut m, "light_3.fits");
+
+        m.handle(Action::RequestTrashRejected);
+        assert_eq!(
+            m.pending,
+            Pending::TrashRejected {
+                count: 2,
+                names: vec!["light_2.fits".into(), "light_3.fits".into()]
+            }
+        );
+        assert!(spy.trashed.lock().unwrap().is_empty(), "nothing yet");
+
+        m.handle(Action::ConfirmTrashRejected);
+        assert_eq!(m.pending, Pending::None);
+        assert_eq!(
+            *spy.trashed.lock().unwrap(),
+            vec![
+                dir.path().join("light_2.fits"),
+                dir.path().join("light_3.fits")
+            ]
+        );
+        let names: Vec<&str> = m
+            .folder
+            .as_ref()
+            .unwrap()
+            .files
+            .iter()
+            .map(|e| e.name.as_str())
+            .collect();
+        assert_eq!(names, vec!["light_1.fits", "light_4.fits"]);
+        assert!(
+            sidecar::load(dir.path()).rejected.is_empty(),
+            "names of frames that have gone are not kept"
+        );
+        assert!(m.toast.as_ref().is_some_and(|t| t.text.contains("Moved 2")));
+    }
+
+    #[test]
+    fn cancelling_leaves_the_rejected_frames_where_they_are() {
+        let dir = folder_of(3, 10, 10);
+        let (mut m, spy) = model_over(dir.path());
+        reject_named(&mut m, "light_2.fits");
+        m.handle(Action::RequestTrashRejected);
+        m.handle(Action::Cancel);
+        assert!(spy.trashed.lock().unwrap().is_empty());
+        assert_eq!(m.rejected_count(), 1);
+    }
+
+    #[test]
+    fn the_confirmation_lists_only_the_first_few_names() {
+        let dir = folder_of(12, 4, 4);
+        let (mut m, _spy) = model_over(dir.path());
+        for entry in &mut m.folder.as_mut().unwrap().files {
+            entry.rejected = true;
+        }
+        m.handle(Action::RequestTrashRejected);
+        match &m.pending {
+            Pending::TrashRejected { count, names } => {
+                assert_eq!(*count, 12);
+                assert_eq!(names.len(), PREVIEW_NAMES);
+            }
+            other => panic!("expected a confirmation, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn with_nothing_rejected_there_is_nothing_to_confirm() {
+        let dir = folder_of(3, 10, 10);
+        let (mut m, _spy) = model_over(dir.path());
+        m.handle(Action::RequestTrashRejected);
+        assert_eq!(m.pending, Pending::None);
+        assert!(m.toast.as_ref().is_some_and(|t| t.text.contains("Nothing")));
+    }
+
+    #[test]
+    fn rejected_frames_on_a_read_only_volume_are_not_offered_to_the_trash() {
+        let dir = folder_of(3, 10, 10);
+        let (mut m, spy) = model_over_read_only(dir.path());
+        reject_named(&mut m, "light_2.fits");
+        assert_eq!(m.rejected_count(), 1, "the mark holds for the session");
+        m.handle(Action::RequestTrashRejected);
+        assert_eq!(m.pending, Pending::None);
+        assert!(m.error.is_some());
+        m.handle(Action::ConfirmTrashRejected);
+        assert!(spy.trashed.lock().unwrap().is_empty());
     }
 }

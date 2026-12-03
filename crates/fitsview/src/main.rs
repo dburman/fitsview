@@ -37,6 +37,10 @@ fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Invocation {
         match arg.as_str() {
             "-V" | "--version" => return Invocation::Version,
             "-h" | "--help" => return Invocation::Help,
+            // The process serial number older versions of macOS hand an
+            // application opened from the Finder. Not a request for help:
+            // treated as one, the application would quit as it opened.
+            other if other.starts_with("-psn_") => {}
             other if other.starts_with('-') => return Invocation::Help,
             other if path.is_none() => path = Some(PathBuf::from(other)),
             // Extra paths are ignored rather than silently opening the last one.
@@ -225,6 +229,18 @@ mod tests {
     #[test]
     fn an_unknown_flag_shows_usage_rather_than_being_treated_as_a_path() {
         assert_eq!(parse_args(args(&["--nonsense"])), Invocation::Help);
+    }
+
+    #[test]
+    fn the_finders_process_number_is_ignored() {
+        // Launched from the Finder by an older macOS, the application gets
+        // this and nothing else. Read as an unknown flag it printed the usage
+        // to nowhere and quit.
+        assert_eq!(parse_args(args(&["-psn_0_12345"])), Invocation::Run(None));
+        assert_eq!(
+            parse_args(args(&["-psn_0_12345", "/tmp/a.fits"])),
+            Invocation::Run(Some(PathBuf::from("/tmp/a.fits")))
+        );
     }
 
     #[test]

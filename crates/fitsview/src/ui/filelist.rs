@@ -8,6 +8,12 @@ use crate::folder::{FileEntry, SortKey};
 /// Width of the panel. Wide enough for a typical capture file name.
 const PANEL_WIDTH: f32 = 260.0;
 
+/// The colour of a keep flag.
+const KEPT: Color32 = Color32::from_rgb(240, 200, 80);
+
+/// The colour of a mark to reject.
+const REJECTED: Color32 = Color32::from_rgb(230, 100, 90);
+
 /// Draws the file list, returning whatever the user asked for.
 ///
 /// The panel can be collapsed to give the image the whole window. `egui` also
@@ -107,6 +113,7 @@ pub fn show(ui: &mut Ui, model: &Model) -> Vec<Action> {
                     );
                 }
             });
+            actions.extend(rejections(ui, model, folder));
             ui.separator();
 
             let selected = folder.selected;
@@ -139,6 +146,70 @@ pub fn show(ui: &mut Ui, model: &Model) -> Vec<Action> {
     actions
 }
 
+/// The count of rejected frames, and what can be done with them.
+fn rejections(ui: &mut Ui, model: &Model, folder: &crate::folder::Folder) -> Vec<Action> {
+    let mut actions = Vec::new();
+    let count = model.rejected_count();
+    let measured = folder.measured() > 0;
+
+    ui.horizontal(|ui| {
+        ui.menu_button("Rejected", |ui| {
+            ui.set_min_width(280.0);
+            if ui
+                .add_enabled(
+                    measured,
+                    egui::Button::new("Reject the frames that stand out"),
+                )
+                .on_hover_text(
+                    "Mark to reject every frame whose background, sharpness, star \
+                     width or roundness is unlike the rest of the folder — the ones \
+                     shown in orange when the list is sorted by that measure.\n\
+                     Frames marked to keep are left alone. Nothing is deleted.",
+                )
+                .on_disabled_hover_text("Measure the folder first")
+                .clicked()
+            {
+                actions.push(Action::RejectOutliers);
+                ui.close();
+            }
+            if ui
+                .add_enabled(count > 0, egui::Button::new("Clear all rejections"))
+                .clicked()
+            {
+                actions.push(Action::ClearRejections);
+                ui.close();
+            }
+            ui.separator();
+            let trash = if count == 1 {
+                "Move the rejected frame to the trash…".to_string()
+            } else {
+                format!("Move {count} rejected frames to the trash…")
+            };
+            if ui
+                .add_enabled(count > 0 && !model.read_only, egui::Button::new(trash))
+                .on_hover_text("Asks first. They go to the system trash, not away for good.")
+                .clicked()
+            {
+                actions.push(Action::RequestTrashRejected);
+                ui.close();
+            }
+        })
+        .response
+        .on_hover_text(
+            "Rejected frames (X) are left out of stacks and exports, and stay on \
+             disk until moved to the trash from here.",
+        );
+        if count > 0 {
+            ui.label(
+                RichText::new(format!("{count} left out of stacks"))
+                    .color(REJECTED)
+                    .small(),
+            );
+        }
+    });
+    actions
+}
+
 /// What drawing one row produced.
 pub struct RowResponse {
     /// Whether the row was clicked.
@@ -156,13 +227,27 @@ fn row(ui: &mut Ui, entry: &FileEntry, selected: bool, key: SortKey, unusual: bo
     let scoped = ui
         .scope(|ui| {
             ui.horizontal(|ui| {
-                // The flag column is present from Phase 3 so that turning it on
-                // in Phase 4 does not shift the layout.
-                let flag = if entry.flagged { "★" } else { " " };
-                ui.label(RichText::new(flag).color(Color32::from_rgb(240, 200, 80)));
+                // One column for both marks, since a frame is never both kept
+                // and rejected.
+                let (mark, colour) = if entry.flagged {
+                    ("★", KEPT)
+                } else if entry.rejected {
+                    ("×", REJECTED)
+                } else {
+                    (" ", KEPT)
+                };
+                ui.label(RichText::new(mark).color(colour));
 
                 let text = RichText::new(&entry.name);
                 let text = if selected { text.strong() } else { text };
+                // Struck through, as the frame is struck out of the stack, but
+                // still legible: it is still there to be looked at and
+                // changed back.
+                let text = if entry.rejected {
+                    text.strikethrough().weak()
+                } else {
+                    text
+                };
                 name_clicked = ui
                     .add(Label::new(text).truncate().sense(Sense::click()))
                     .clicked();
@@ -262,6 +347,7 @@ mod tests {
             size: 1024,
             stamp: None,
             flagged: false,
+            rejected: false,
             quality,
             stars: None,
         }

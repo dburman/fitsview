@@ -45,7 +45,7 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y libgtk-3-dev libxkbcommon-dev libssl-dev
+          sudo apt-get install -y libgtk-3-dev libxkbcommon-dev libssl-dev desktop-file-utils
 
       # A release that fails its own tests is not worth publishing.
       - name: cargo test
@@ -100,7 +100,19 @@ jobs:
           cp "${{ matrix.built }}/${{ matrix.binary }}" dist/
           # The licence travels with every copy, as it asks to.
           cp README.md LICENSE dist/
+          # Something to start from the desktop rather than only a terminal:
+          # an application on macOS, a menu entry and its installer on Linux.
+          if [ "$RUNNER_OS" = "macOS" ]; then
+            ./scripts/package-macos.sh "${{ matrix.built }}/${{ matrix.binary }}" dist
+            dist/fitsview.app/Contents/MacOS/fitsview --version
+          elif [ "$RUNNER_OS" = "Linux" ]; then
+            ./scripts/package-linux.sh dist
+            desktop-file-validate dist/fitsview.desktop
+          fi
           cd dist
+          # Without this, macOS tar adds a ._ file beside each file that
+          # carries extended attributes, littering the application.
+          export COPYFILE_DISABLE=1
           if [ "$RUNNER_OS" = "Windows" ]; then
             7z a "../fitsview-${{ matrix.name }}.zip" .
           else

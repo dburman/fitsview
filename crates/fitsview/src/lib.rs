@@ -18,10 +18,14 @@
 //!   on a background thread with progress and cancellation.
 //! - [`library`] finds the darks and flats that suit a night.
 //! - [`masters`] makes master darks and flats from the library, and keeps them.
+//! - [`latest`] answers only the newest request on a worker thread, for work
+//!   asked for faster than it can be done while an arrow key is held.
 //! - [`loader`] decodes images on a worker thread and caches the results.
 //! - [`natsort`] orders file names so `light_2` comes before `light_10`.
 //! - [`view`] is the zoom and pan arithmetic.
 //! - [`watch`] notices frames added to the open folder while it is open.
+//! - [`render`] draws the frame on screen into display pixels off the
+//!   interface thread.
 //! - [`texture`] converts decoded samples into something the GPU can draw,
 //!   including the vertical flip FITS requires.
 //! - [`ui`] is the only part that touches `eframe`, and contains no rules of
@@ -41,6 +45,7 @@ pub mod crash;
 pub mod folder;
 pub mod icon;
 pub mod jobs;
+pub mod latest;
 pub mod library;
 pub mod loader;
 pub mod masters;
@@ -48,6 +53,7 @@ pub mod measurements;
 pub mod memory;
 pub mod natsort;
 pub mod prepare;
+pub mod render;
 pub mod shortcuts;
 pub mod sidecar;
 pub mod stardetect;

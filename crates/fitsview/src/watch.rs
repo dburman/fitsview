@@ -141,6 +141,7 @@ mod tests {
                 modified_nanos: 0,
             }),
             flagged: false,
+            rejected: false,
             stars: None,
             quality: None,
         }

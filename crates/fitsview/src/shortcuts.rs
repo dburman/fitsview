@@ -10,7 +10,12 @@ pub const SHORTCUTS: &[(&str, &str)] = &[
     ("→  ↓  Space  PgDn", "Next file"),
     ("←  ↑  PgUp", "Previous file"),
     ("Home / End", "First / last file"),
+    (
+        "C",
+        "Flip back to the frame viewed before, and again to return",
+    ),
     ("K", "Toggle keep flag"),
+    ("X", "Reject: leave out of stacks and exports"),
     ("Delete / Backspace", "Delete to trash"),
     ("Shift+Delete", "Delete a flagged file without asking"),
     ("F2", "Rename"),
@@ -24,6 +29,7 @@ pub const SHORTCUTS: &[(&str, &str)] = &[
     ("G", "Show or hide the histogram"),
     ("L", "Hide or show the file list"),
     ("F / 1", "Fit to window / actual size"),
+    ("+ / -", "Zoom in / out"),
     ("Scroll", "Zoom about the pointer"),
     ("Drag", "Pan"),
     ("F5", "Rescan the folder"),
@@ -88,6 +94,9 @@ mod tests {
             "I",
             "F5",
             "Esc",
+            "C",
+            "X",
+            "+ / -",
         ] {
             assert!(text.contains(expected), "the list is missing {expected}");
         }

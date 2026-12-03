@@ -86,6 +86,11 @@ pub fn show(ui: &mut Ui, model: &Model) -> Vec<Action> {
                 .as_ref()
                 .and_then(crate::folder::Folder::selected_entry)
                 .is_some_and(|e| e.flagged);
+            let rejected = model
+                .folder
+                .as_ref()
+                .and_then(crate::folder::Folder::selected_entry)
+                .is_some_and(|e| e.rejected);
 
             if ui
                 .add_enabled(
@@ -96,6 +101,17 @@ pub fn show(ui: &mut Ui, model: &Model) -> Vec<Action> {
                 .clicked()
             {
                 actions.push(Action::ToggleFlag);
+            }
+            if ui
+                .add_enabled(has_selection, Button::new("× Reject").selected(rejected))
+                .on_hover_text(
+                    "Reject this frame (X): it is left out of stacks and exports. \
+                     The file is untouched until you move the rejected frames to \
+                     the trash from the file list.",
+                )
+                .clicked()
+            {
+                actions.push(Action::ToggleReject);
             }
             // A read-only volume — a Windows-formatted drive on macOS is the
             // common one — cannot have its files changed at all. Greying the
@@ -142,6 +158,20 @@ pub fn show(ui: &mut Ui, model: &Model) -> Vec<Action> {
                 .clicked()
             {
                 actions.push(Action::ActualSize);
+            }
+            if ui
+                .add_enabled(has_image, Button::new("−"))
+                .on_hover_text("Zoom out (-)")
+                .clicked()
+            {
+                actions.push(Action::ZoomOut);
+            }
+            if ui
+                .add_enabled(has_image, Button::new("+"))
+                .on_hover_text("Zoom in (+)")
+                .clicked()
+            {
+                actions.push(Action::ZoomIn);
             }
 
             ui.separator();

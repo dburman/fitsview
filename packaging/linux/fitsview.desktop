@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=fitsview
+GenericName=FITS Image Viewer
+Comment=Go through a night of telescope frames, keep the good ones, and stack them
+Exec=fitsview %f
+Icon=fitsview
+Terminal=false
+Categories=Science;Astronomy;
+MimeType=image/fits;
+Keywords=FITS;astronomy;astrophotography;stack;calibrate;

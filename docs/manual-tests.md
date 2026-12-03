@@ -583,3 +583,63 @@ one at a time does nearly as well.
       remembered after a restart.
 - [ ] Stepping through colour frames with it on is a little slower, but does
       not stall.
+
+## Drawing off the interface thread
+
+- [ ] Hold down the right arrow through a folder of full-frame colour frames
+      with the stretch on: the window keeps redrawing smoothly, the file list
+      scrolls, and the picture follows a step or two behind the key, never
+      freezing.
+- [ ] Let go: the picture settles on the frame selected, not one before it.
+- [ ] Step between frames of the same size: the last picture stays up until the
+      next is drawn, with no flash of an empty window.
+- [ ] Step to a frame of a different size: "Loading…" shows for a moment
+      rather than the old picture stretched to the new shape.
+- [ ] Zoom to 100% on a frame larger than 4096 pixels and pan briskly: the
+      blurred overview shows underneath while each sharp tile is drawn, and
+      the tiles are never from the previous frame.
+- [ ] Toggle the stretch with the histogram open: the histogram's markers move
+      with the picture.
+
+## Rejecting frames
+
+- [ ] `X` strikes the frame through in the list with a red ×, and the toolbar's
+      Reject button lights; `X` again restores it.
+- [ ] `K` on a rejected frame keeps it and takes the rejection off; `X` on a
+      kept frame does the reverse.
+- [ ] The rejections survive quitting and reopening the folder.
+- [ ] Stack the folder with two frames rejected: the message ends "2 rejected
+      frames left out", and the stack's history counts two fewer frames.
+- [ ] Measure a folder, then **Rejected → Reject the frames that stand out**:
+      the frames marked are the ones shown in orange under each sort order,
+      and none marked to keep.
+- [ ] **Rejected → Move … to the trash…** asks first, naming them; Cancel leaves
+      them all. Confirming moves them to the system trash, where they can be
+      found, and the selection lands on the next frame left.
+- [ ] On a read-only volume, the trash item is greyed out and `X` still marks
+      frames for the session.
+
+## Flipping and keyboard zoom
+
+- [ ] Click a frame far down the list, then another, and press `C`: the first
+      comes back at once, at the same zoom and pan. `C` again returns.
+- [ ] Delete the frame on screen, then press `C`: it goes to the frame viewed
+      before the deleted one, never to the deleted one.
+- [ ] `C` while renaming types a C into the name.
+- [ ] `+`, `=` and `-` zoom about the middle of the window, as do the toolbar's
+      − and + buttons. Command/Control with them scales the whole interface
+      instead, and does not zoom the image.
+
+## Starting from the desktop
+
+- [ ] macOS: unpack the release, clear the quarantine as the README says, move
+      `fitsview.app` to Applications and start it from Launchpad and from
+      Spotlight. The Dock shows the rounded star icon, sharp.
+- [ ] macOS: started that way it reopens the last folder, and a folder dropped
+      on the window opens.
+- [ ] macOS: `fitsview.app/Contents/MacOS/fitsview --version` works from a
+      terminal.
+- [ ] Linux: `./install.sh` from the unpacked release; fitsview appears in the
+      desktop's application list under Science with its icon, and starts.
+- [ ] Linux: a FITS file's "Open With" offers fitsview, and opens that file.
+- [ ] Linux: deleting the three files `install.sh` printed removes it.

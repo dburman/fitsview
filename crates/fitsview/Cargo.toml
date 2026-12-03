@@ -25,6 +25,9 @@ trash = "5.2.7"
 [dev-dependencies]
 criterion = "0.8.2"
 fits-core = { workspace = true, features = ["test-util"] }
+# Writes the icon files the macOS and Linux packages carry. Already in the
+# build through eframe; only the `make-icon` example uses it directly.
+png = "0.18"
 tempfile = "3.27.0"
 
 [[bench]]

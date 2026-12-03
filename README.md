@@ -40,8 +40,10 @@ is free and open source under the [MIT License](LICENSE).
 **Opening images.** Reads every common FITS format an astronomy camera writes:
 8, 16, 32 and 64-bit integers and 32 and 64-bit floats, signed or unsigned, mono
 or colour. A 24-megapixel frame decodes in about **5 ms**. Images are read on a
-background thread and neighbours are fetched before you ask for them, so holding
-down the arrow key through a folder never makes the window wait.
+background thread and neighbours are fetched before you ask for them, and each
+is drawn for the screen — stretched, converted and counted for the histogram —
+on threads of its own, so holding down the arrow key through a folder never
+makes the window wait.
 
 **Going through a folder.** Opens a folder and lists only the FITS files in it,
 in the order a human would expect: `light_2` before `light_10`. Subfolders are
@@ -49,8 +51,11 @@ searched two levels down, which is the way captures are filed — target, then
 date, then filter — so opening a target gathers every night of it. Zoom and pan
 stay put as you step between frames, so comparing the same corner of each is a
 matter of holding an arrow key. Step through with
-the arrow keys, Space, or Page Up and Down. The file list collapses to the edge
-when you want the image to fill the screen.
+the arrow keys, Space, or Page Up and Down. `C` flips back to the frame you were
+looking at before, and again to return, at the same zoom and pan: jump to the
+sharpest frame of the night, flip to the one in question, and the difference
+shows. The file list collapses to the edge when you want the image to fill the
+screen.
 
 **During a session.** Leave the folder open while the camera works and each new
 frame joins the list a few seconds after it is saved, is measured as it
@@ -60,11 +65,20 @@ frame follows the session, moving on to each one as it lands. A frame caught
 halfway through being written says so and opens when it is finished, rather
 than being reported as damaged.
 
-**Culling.** Mark a frame to keep with `K`, delete one with `Delete`. Deleting
-always moves the file to the system trash, never destroys it, and a frame marked
-to keep always asks first. A folder on a volume that cannot be written to says
-so in the status line and greys out the buttons that would fail. Rename with `F2`. Keep marks are stored beside the
-images, so they survive restarting and travel with the folder if you copy it.
+**Culling.** Mark a frame to keep with `K`, reject one with `X`, delete one with
+`Delete`. A rejected frame stays where it is, struck through in the list, and is
+left out of every stack and export; press `X` again and it is back. When you are
+sure, **Rejected → Move to the trash** sends them all at once, after asking.
+**Rejected → Reject the frames that stand out** marks every frame whose
+background, sharpness, star width or roundness is unlike the rest of the folder
+— the ones the list shows in orange — so a night's worst frames can be set
+aside in one go and looked over before anything is thrown away. A frame marked
+to keep is never rejected, and keeping a rejected frame takes the mark off.
+Deleting always moves the file to the system trash, never destroys it, and a
+frame marked to keep always asks first. A folder on a volume that cannot be written to says
+so in the status line and greys out the buttons that would fail. Rename with `F2`. Keep and reject marks are stored
+beside the images, so they survive restarting and travel with the folder if you
+copy it.
 The list can be ordered by sky background, sharpness, star width or roundness
 instead of by name, which brings the frames worth throwing out to one end.
 Background and sharpness are taken as each frame is viewed, or for the whole
@@ -76,8 +90,9 @@ the figures straight back, and only a frame changed since is measured again.
 
 **Seeing the image.** A raw frame is almost black; `S` applies the standard
 midtone stretch that puts the sky background at a sensible brightness and brings
-the faint signal into view. Zoom with the wheel about the pointer, drag to pan,
-`F` to fit, `1` for actual size.
+the faint signal into view. Zoom with the wheel about the pointer, or `+` and
+`-` about the middle of the window; drag to pan, `F` to fit, `1` for actual
+size.
 
 **Extract background** (`E`) takes a smooth gradient out of what is shown —
 light pollution, the moon, vignetting a flat did not remove — so that faint dust
@@ -140,6 +155,7 @@ detection is obvious rather than hidden inside a number. It takes about 16 ms on
 a 24-megapixel frame, runs in the background, and is off until asked for.
 
 **Stacking.** **Stack folder** combines a night into one image per filter,
+leaving out the frames you rejected,
 lining the frames up by their stars, so the signal adds while the noise adds
 only with its root. Each frame is laid exactly where it belongs, to a fraction
 of a pixel, by the Lanczos kernel — neither rounded to the nearest pixel, which
@@ -176,7 +192,7 @@ figures. The histogram shows where the stretch is putting things.
 
 **Throughout.** Everything is reachable from the keyboard; press `?` for the
 list. No `unsafe` code anywhere in the project, enforced by the compiler. Tested
-by 873 automated tests, run on macOS, Linux and Windows on every change, and
+by 946 automated tests, run on macOS, Linux and Windows on every change, and
 again on each system before its download is built.
 
 ---
@@ -185,8 +201,9 @@ again on each system before its download is built.
 
 Every tagged release carries a ready-built binary for each platform on its
 [releases page](https://github.com/dburman/fitsview/releases). Take the one that
-matches your machine. There is no installer and no runtime to install
-separately: the download is a single executable.
+matches your machine. There is no runtime to install separately: the program is
+a single executable, which on a Mac comes wrapped as an application too, and on
+Linux with a menu entry and a script to install it.
 
 | File | For |
 |------|-----|
@@ -201,41 +218,53 @@ see [Building and Running](#building-and-running) below.
 
 ```bash
 tar xzf fitsview-macos-arm64.tar.gz
-xattr -d com.apple.quarantine ./fitsview
-./fitsview
+xattr -dr com.apple.quarantine fitsview.app
+mv fitsview.app /Applications/
 ```
 
-The second line matters. The binary carries only the signature the linker
-applies, so macOS quarantines anything downloaded and refuses to open it,
-usually with a message about the developer not being verified. Clearing the
-quarantine flag is what that dialog's *Open Anyway* button does. Right-clicking
-the binary and choosing **Open** works too.
+Then start it from Launchpad, Spotlight or the Applications folder like any
+other application, and keep it in the Dock if you like.
 
-To keep it to hand, move it somewhere on your `PATH`:
+The second line matters. The application carries only an ad-hoc signature, not
+one from an Apple developer certificate, so macOS quarantines it on download
+and refuses to open it, usually with a message about the developer not being
+verified. Clearing the quarantine flag is what that dialog's *Open Anyway*
+button does. Right-clicking the application and choosing **Open** works too.
+
+Started from the Finder, it reopens the folder you had last. Open others with
+**Open Folder…** or by dropping them on the window. Double-clicking a FITS file
+in the Finder does not open it in fitsview: macOS hands such a file over in a
+way that would need `unsafe` code to receive, which this project does not have.
+
+The archive also holds the bare program, for a terminal. To keep it to hand,
+move it somewhere on your `PATH`:
 
 ```bash
+xattr -d com.apple.quarantine ./fitsview
 sudo mv fitsview /usr/local/bin/
 ```
-
-There is no `.app` bundle, so it starts from a terminal rather than from
-Launchpad or Spotlight.
 
 ### Linux
 
 ```bash
 tar xzf fitsview-linux-x86_64.tar.gz
-chmod +x fitsview
+./install.sh
+```
+
+That copies the program to `~/.local/bin`, and puts an entry with its icon in
+your desktop's list of applications, under Science, offered for opening FITS
+files. Nothing outside your home folder is touched and nothing needs `sudo`;
+the script prints the three files it wrote, which are all there is to delete to
+take it away again. Or run it where it is, without installing anything:
+
+```bash
 ./fitsview
 ```
 
 The binary needs a working graphics driver, which on most systems means Mesa,
 and `xdg-desktop-portal` with a backend for your desktop — the file dialogs go
 through the portal, so a missing one shows up as the Open buttons doing
-nothing. Both are present on an ordinary desktop install. To keep it to hand:
-
-```bash
-sudo mv fitsview /usr/local/bin/
-```
+nothing. Both are present on an ordinary desktop install.
 
 ### Windows
 
@@ -315,8 +344,14 @@ quarantine flag:
 xattr -d com.apple.quarantine ./fitsview
 ```
 
-Signing it properly needs an Apple developer certificate. There is no `.app`
-bundle, so the binary runs from a terminal rather than from Launchpad.
+Signing it properly needs an Apple developer certificate. To wrap it as an
+application, as the release does:
+
+```bash
+./scripts/package-macos.sh target/release/fitsview .
+```
+
+which writes `fitsview.app` here, with its icon, signed ad hoc.
 
 ### Linux
 
@@ -339,6 +374,14 @@ The equivalents elsewhere, which are the same libraries under different names:
 | Fedora | `gcc pkgconf-pkg-config wayland-devel libxkbcommon-devel` |
 | Arch | `base-devel pkgconf wayland libxkbcommon` |
 | openSUSE | `gcc pkg-config wayland-devel libxkbcommon-devel` |
+
+To install what you built the way the release installs, with a menu entry and
+its icon:
+
+```bash
+./scripts/package-linux.sh target/release
+target/release/install.sh
+```
 
 At **run** time you also need a working graphics driver, which on most systems
 means Mesa, and `xdg-desktop-portal` with a backend for your desktop. The file
